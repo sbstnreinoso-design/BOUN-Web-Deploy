@@ -6015,6 +6015,7 @@ def _mj_targets() -> dict:
         prods = []
     by_id = {p["id"]: p for p in prods}
     codes, ml, fa, meta = {}, {}, {}, {}
+    ml_kat = {}   # publicaciones de María en la 2ª cuenta ML (KATNOLOGY)
     for p in prods:
         # mj_qty <= 0 o null = "todas las unidades" (sin tope).
         try:
@@ -6046,6 +6047,8 @@ def _mj_targets() -> dict:
                 "thumb": l.get("ml_thumb") or ""}
         if ch == "mercadolibre":
             ml[ext] = info
+        elif ch == "mercadolibre_kat":
+            ml_kat[ext] = info
         elif ch == "falabella":
             fa[ext] = info
         c = str(by_id[pid].get("code") or "").strip().upper()
@@ -6061,6 +6064,7 @@ def _mj_targets() -> dict:
     # cantidad; respaldo: costo landed).  La parte de componentes BOUN no
     # se atribuye.  El cupo (mj_qty) de cada componente aplica igual.
     ml_combo, fa_combo, code_combo = {}, {}, {}
+    ml_kat_combo = {}
     try:
         cdefs = _combos_def() or {}
     except Exception:
@@ -6127,9 +6131,12 @@ def _mj_targets() -> dict:
                 ch = l.get("channel") or "mercadolibre"
                 if ch == "mercadolibre":
                     ml_combo[ext] = cinfo
+                elif ch == "mercadolibre_kat":
+                    ml_kat_combo[ext] = cinfo
                 elif ch == "falabella":
                     fa_combo[ext] = cinfo
     return {"ml": ml, "fa": fa, "codes": codes, "meta": meta,
+            "ml_kat": ml_kat, "ml_kat_combo": ml_kat_combo,
             "ml_combo": ml_combo, "fa_combo": fa_combo,
             "code_combo": code_combo, "has": bool(prods)}
 
@@ -6514,14 +6521,33 @@ def _mj_sync(window_days=None) -> dict:
     shopify_ok = set()
 
     # ── MercadoLibre (comisión real = sale_fee · liberación = money_release_date) ──
-    ml_set = tg["ml"]
-    ml_combo = tg.get("ml_combo", {})
-    if ml_set or ml_combo:
+    # Se leen las DOS cuentas de MercadoLibre: BOUN COLOMBIA (token principal) y
+    # KATNOLOGY (2ª cuenta, token ml_kat_*). Las publicaciones de María en KAT
+    # vienen de inventory_links channel=mercadolibre_kat y sus ventas se guardan
+    # con plataforma 'mercadolibre_kat' (mismos costos reales, cupo y limpieza
+    # por canal: si KAT falla, su historial NO se toca).
+    ml_complete_by = {}
+    _ML_ACCTS = []
+    try:
+        from ml_scraper import _ml_session_auth as _auth_boun
+        _ML_ACCTS.append(("mercadolibre", "ML", _auth_boun,
+                          tg["ml"], tg.get("ml_combo", {})))
+    except Exception as e:
+        errores.append("ML: %s" % str(e)[:90])
+    try:
+        from ml_scraper import _ml_kat_session_auth as _auth_kat
+        _ML_ACCTS.append(("mercadolibre_kat", "ML KAT", _auth_kat,
+                          tg.get("ml_kat", {}), tg.get("ml_kat_combo", {})))
+    except Exception:
+        pass
+    for _plat, _lbl, _auth, ml_set, ml_combo in _ML_ACCTS:
+        if not (ml_set or ml_combo):
+            continue
         try:
-            from ml_scraper import _ml_session_auth, ML_API as _MLAPI
-            s, uid = _ml_session_auth()
+            from ml_scraper import ML_API as _MLAPI
+            s, uid = _auth()
             if not s:
-                errores.append("ML sin conexión")
+                errores.append("%s sin conexión" % _lbl)
             else:
                 # Asegurar versión por defecto (otras secciones pueden dejar
                 # "Api-Version: 1" pegado y eso oculta money_release_date).
@@ -6553,8 +6579,8 @@ def _mj_sync(window_days=None) -> dict:
                         # del tope es un error real que bloquea la limpieza.
                         if offset >= 10000:
                             break                 # ml_paged_ok queda True
-                        errores.append("ML orders HTTP %d (offset %d)"
-                                       % (r.status_code, offset))
+                        errores.append("%s orders HTTP %d (offset %d)"
+                                       % (_lbl, r.status_code, offset))
                         ml_paged_ok = False
                         break
                     d = r.json()
@@ -6750,7 +6776,7 @@ def _mj_sync(window_days=None) -> dict:
                     rel = t["rel"]
                     libre = bool(t.get("rel_done") or (rel and rel <= today))
                     rows.append({
-                        "plataforma": "mercadolibre", "order_id": t["oid"],
+                        "plataforma": _plat, "order_id": t["oid"],
                         "item_id": t["iid"],
                         "product_id": t["info"].get("product_id"),
                         "codigo": t["info"].get("code", ""),
@@ -6770,9 +6796,9 @@ def _mj_sync(window_days=None) -> dict:
                 # ML solo se considera COMPLETO si la sesión existía y todas
                 # las páginas se leyeron OK. Un corte parcial deja ml_complete
                 # en False y la limpieza no borrará su historial.
-                ml_complete = ml_paged_ok
+                ml_complete_by[_plat] = ml_paged_ok
         except Exception as e:
-            errores.append("ML: %s" % str(e)[:90])
+            errores.append("%s: %s" % (_lbl, str(e)[:90]))
 
     # ── Falabella (comisión y liberación estimadas por configuración) ──
     fa_set = tg["fa"]
@@ -7114,7 +7140,7 @@ def _mj_sync(window_days=None) -> dict:
               "retencion", "costo_envio", "costo_publicidad", "neto_mj")
     dev_rows = []
     for r in final_rows:
-        if r.get("plataforma") != "mercadolibre":
+        if r.get("plataforma") not in ("mercadolibre", "mercadolibre_kat"):
             continue
         fr = ml_refund.get(str(r.get("order_id") or ""), 0.0)
         if fr <= 0:
@@ -7123,7 +7149,7 @@ def _mj_sync(window_days=None) -> dict:
         if iid.endswith("#DEV"):
             continue
         dv = {
-            "plataforma": "mercadolibre", "order_id": r.get("order_id"),
+            "plataforma": r.get("plataforma"), "order_id": r.get("order_id"),
             "item_id": iid + "#DEV", "product_id": r.get("product_id"),
             "codigo": r.get("codigo", ""),
             "nombre": "Devolución · " + (r.get("nombre") or ""),
@@ -7179,9 +7205,7 @@ def _mj_sync(window_days=None) -> dict:
         # parcial, su plataforma NO entra en ok_plats y su historial se
         # conserva intacto (antes, un fallo transitorio borraba esas ventas y
         # el saldo se hundía a negativo hasta la próxima corrida completa).
-        ok_plats = set()
-        if ml_complete:
-            ok_plats.add("mercadolibre")
+        ok_plats = set(p for p, ok in ml_complete_by.items() if ok)
         if fa_complete:
             ok_plats.add("falabella")
         ok_plats |= shopify_ok

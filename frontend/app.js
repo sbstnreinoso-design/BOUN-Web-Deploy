@@ -933,7 +933,7 @@ async function renderSales(force){
 
 // ── MARÍA JOSÉ · Liquidación ─────────────────────────────────────────────────
 let MJ=null, MJ_FROM="", MJ_TO="";
-const MJ_PLAT={mercadolibre:["MercadoLibre","#E0A23C"],falabella:["Falabella","#7FB3E0"],
+const MJ_PLAT={mercadolibre:["MercadoLibre","#E0A23C"],mercadolibre_kat:["ML KAT","#B48BE0"],falabella:["Falabella","#7FB3E0"],
   shopify_boun:["Shopify BOUN","#3FCB82"],shopify_kat:["Shopify KAT","#E68CA8"]};
 function mjPlatChip(p){ const [lbl,col]=MJ_PLAT[p]||[p,"#9B9A96"];
   return `<span style="display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:11px;border:1px solid ${col}55;background:${col}1A;color:${col};font-size:10.5px;font-weight:700"><span style="width:6px;height:6px;border-radius:50%;background:${col}"></span>${esc(lbl)}</span>`; }
