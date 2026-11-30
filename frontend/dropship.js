@@ -111,6 +111,12 @@ function drawDropship() {
         <div class="bar"><i style="width:${pubPct}%;background:var(--green)"></i></div>
       </div>
       <div class="ds-kpi">
+        <div class="k">Publicaciones</div>
+        <div class="v">${dsN(k.publicaciones)}</div>
+        <div class="s">Dropi <b>${dsN(k.pub_dropi)}</b> · De Rocha <b>${dsN(k.pub_derocha)}</b><br>${dsN(k.prod_dropi)} + ${dsN(k.prod_derocha)} producto(s)</div>
+        ${k.publicaciones ? `<div class="bar"><i style="width:${Math.round((k.pub_dropi || 0) / k.publicaciones * 100)}%;background:var(--blue)"></i><i style="width:${Math.round((k.pub_derocha || 0) / k.publicaciones * 100)}%;background:var(--violet)"></i></div>` : ""}
+      </div>
+      <div class="ds-kpi">
         <div class="k">Ventas 30 días</div>
         <div class="v">${dsN(k.unid30)} <span style="font-size:13px;color:var(--muted);font-weight:700">u.</span></div>
         <div class="s">${k.ventas30} orden(es) · ${cop(k.bruto30)} vendidos${porDesp ? ` · <span class="amber">${porDesp} por despachar</span>` : ""}</div>
@@ -167,10 +173,13 @@ function dsDrawInventario() {
     const wPub = tot ? Math.round(pub / tot * 100) : 0;
     const estado = p.estado === "migrado" ? `<span class="ds-pill v">→ Bodega Bogotá</span>` :
       p.estado === "pausado" ? `<span class="ds-pill m">Pausado</span>` :
+      p.sin_control ? `<span class="ds-pill m" title="De Rocha no muestra stock. El motor no toca sus publicaciones hasta que cargues uno con ✎ Stock.">Stock manual en ML</span>` :
       st == null ? `<span class="ds-pill r">Sin stock leído</span>` :
       pub <= 0 ? `<span class="ds-pill r">Agotado</span>` :
       pub <= 5 ? `<span class="ds-pill a">Stock bajo</span>` : `<span class="ds-pill g">Activo</span>`;
-    const fuente = st == null ? `<span class="amber">${esc(p.stock_error || "sin lectura")}</span>` :
+    const esDR = p.proveedor_tipo === "derocha";
+    const fuente = p.sin_control ? `<span class="ds-dim">De Rocha no muestra stock</span>` :
+      st == null ? `<span class="amber">${esc(p.stock_error || "sin lectura")}</span>` :
       `${p.stock_fuente === "dropi" ? "Dropi" : "Manual"} · ${dsAgo(p.stock_ts)}${p.stock_error ? ` · <span class="amber" title="${esc(p.stock_error)}">⚠ error al releer</span>` : ""}`;
     const pubs = (p.ml_items || []).map(it => `<a href="https://articulo.mercadolibre.com.co/${esc(it.item_id.replace(/^MCO/, "MCO-"))}" target="_blank" rel="noopener" style="text-decoration:none">${dsAcct(it.acct)}</a>`).join(" ");
     const cubre = (p.dias_cobertura != null && p.stock_proveedor != null) ? `<div class="ds-meta">${p.dias_cobertura > 99 ? "+99" : p.dias_cobertura} días de cobertura</div>` : "";
@@ -179,7 +188,9 @@ function dsDrawInventario() {
       <td style="min-width:230px">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="ds-sku">${esc(p.sku)}</span>${p.ganador ? `<span class="ds-pill g" title="Cumple los 3 criterios">★ Ganador</span>` : ""}</div>
         <div class="ds-name" style="margin-top:4px">${esc(p.nombre)}</div>
-        <div class="ds-meta">${p.proveedor_dropi ? esc(p.proveedor_dropi) + " · " : ""}${p.link_dropi ? `<a href="${esc(p.link_dropi)}" target="_blank" rel="noopener">Ver en Dropi ↗</a>` : '<span class="amber">sin link de Dropi</span>'}</div>
+        <div class="ds-meta">${esDR
+          ? `<span class="ds-pill v" style="padding:1px 7px">De Rocha</span> ${p.link_derocha ? `<a href="${esc(p.link_derocha)}" target="_blank" rel="noopener">Ver en De Rocha ↗</a>` : '<span class="amber">sin link</span>'}`
+          : `${p.proveedor_dropi ? esc(p.proveedor_dropi) + " · " : ""}${p.link_dropi ? `<a href="${esc(p.link_dropi)}" target="_blank" rel="noopener">Ver en Dropi ↗</a>` : '<span class="amber">sin link de Dropi</span>'}`}</div>
       </td>
       <td class="r"><div class="ds-num">${cop(p.costo)}</div>${precioDropi}</td>
       <td class="ds-stock">
@@ -202,7 +213,7 @@ function dsDrawInventario() {
     <div class="ds-scroll"><table class="ds-table stack" style="min-width:980px">
       <thead><tr><th>Producto</th><th class="r">Costo</th><th>Publicable / stock</th><th class="c">Publicado en</th><th class="r">Ventas 30 d</th><th class="r">Utilidad 30 d</th><th>Estado</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
-      <tfoot><tr><td>${tot.activos} activo(s)</td><td></td><td><span class="ds-num" style="color:var(--green)">${dsN(tot.publicable_total)}</span> <span class="ds-meta" style="display:inline">de ${dsN(tot.stock_total)} u.</span></td><td></td><td class="r">${dsN(tot.unid30)}</td><td class="r">${cop(tot.util30)}</td><td colspan="2"></td></tr></tfoot>
+      <tfoot><tr><td>${tot.activos} activo(s) · ${dsN(tot.publicaciones)} publicación(es)</td><td></td><td><span class="ds-num" style="color:var(--green)">${dsN(tot.publicable_total)}</span> <span class="ds-meta" style="display:inline">de ${dsN(tot.stock_total)} u.</span></td><td></td><td class="r">${dsN(tot.unid30)}</td><td class="r">${cop(tot.util30)}</td><td colspan="2"></td></tr></tfoot>
     </table></div></div>`;
 }
 
@@ -336,7 +347,7 @@ async function dsSync() {
 function dsStockModal(sku) {
   const p = (DS.productos || []).find(x => x.sku === sku); if (!p) return;
   openModal(`<h3>Stock del proveedor</h3>
-    <div class="sub"><span class="ds-sku">${esc(p.sku)}</span> ${esc(p.nombre)}<br>Escribe las unidades que tiene el proveedor ahora (lo que ves en Dropi). La app aplica el colchón del ${dsN(p.colchon_efectivo)} % y publica el resto.</div>
+    <div class="sub"><span class="ds-sku">${esc(p.sku)}</span> ${esc(p.nombre)}<br>Escribe las unidades que tiene el proveedor ahora (${p.proveedor_tipo === "derocha" ? "lo que te confirme De Rocha" : "lo que ves en Dropi"}).${p.sin_control ? " Al guardar, el motor empieza a manejar el stock de sus publicaciones." : ""} La app aplica el colchón del ${dsN(p.colchon_efectivo)} % y publica el resto.</div>
     <div class="ds-form"><div class="full"><label>Unidades en la bodega del proveedor</label>
       <input id="dsStockIn" class="field" type="number" min="0" value="${p.stock_proveedor == null ? "" : p.stock_proveedor}" oninput="dsStockPrev(${Number(p.colchon_efectivo) || 0})"></div>
       <div class="full" id="dsStockPrev"></div></div>
@@ -368,15 +379,79 @@ function dsItemsRows(items) {
     </div>`).join("");
 }
 
-function dsSkuSugerido(nombre) {
+function dsSkuSugerido(nombre, pref) {
   const stop = new Set(["DE", "PARA", "CON", "Y", "EL", "LA", "LOS", "LAS", "EN", "POR", "UN", "UNA", "DEL", "AL"]);
   const w = (nombre || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toUpperCase()
     .replace(/[^A-Z0-9 ]/g, " ").split(/\s+/).filter(x => x && !stop.has(x));
-  return w.length ? "DS-" + w.slice(0, 3).map((x, i) => i === 0 ? x.slice(0, 3) : x.slice(0, 7)).join("-") : "";
+  return w.length ? "DS-" + (pref ? pref + "-" : "") + w.slice(0, 3).map((x, i) => i === 0 ? x.slice(0, 3) : x.slice(0, 7)).join("-") : "";
 }
 
 let DS_LINK_T = null;
-function dsLinkDebounce(el) { clearTimeout(DS_LINK_T); DS_LINK_T = setTimeout(() => dsLeerDropi(el), 350); }
+function dsLinkDebounce(el) { clearTimeout(DS_LINK_T); DS_LINK_T = setTimeout(() => dsLeerLink(el), 350); }
+const dsEsDerocha = v => /derocha\.(com\.co|ecometri\.shop)/i.test(v || "");
+
+// ① acepta link de Dropi o de De Rocha. Dropi sigue exactamente igual.
+function dsLeerLink(el) {
+  const v = (el.value || "").trim();
+  const tipo = dsEsDerocha(v) ? "derocha" : "dropi";
+  dsSetTipo(tipo);
+  return tipo === "derocha" ? dsLeerDerocha(el) : dsLeerDropi(el);
+}
+
+function dsSetTipo(tipo) {
+  const g = id => document.getElementById(id);
+  if (!g("dsPTipo")) return;
+  const prev = g("dsPTipo").value;
+  g("dsPTipo").value = tipo;
+  const dr = tipo === "derocha";
+  if (g("dsPStockBox")) g("dsPStockBox").style.display = dr ? "" : "none";
+  if (g("dsPCostoHint")) g("dsPCostoHint").textContent = dr ? "Se llena con el precio de De Rocha; cámbialo si te cobran otro." : "Se llena con el precio de Dropi; cámbialo si el proveedor te cobra otro.";
+  if (g("dsPProvLbl")) g("dsPProvLbl").textContent = dr ? "Proveedor" : "Proveedor / bodega en Dropi";
+  if (dr) { g("dsPDropi").value = ""; if (!g("dsPProv").value.trim() || prev !== "derocha") g("dsPProv").value = "De Rocha"; }
+  else if (prev === "derocha" && g("dsPProv").value === "De Rocha") g("dsPProv").value = "";
+  const sk = g("dsPSku");   // ajusta la marca del SKU sugerido al cambiar de proveedor
+  if (sk && sk.value) {
+    if (dr && /^DS-(?!DR-)/i.test(sk.value)) sk.value = sk.value.replace(/^DS-/i, "DS-DR-");
+    if (!dr && /^DS-DR-/i.test(sk.value)) sk.value = sk.value.replace(/^DS-DR-/i, "DS-");
+  }
+}
+
+async function dsLeerDerocha(el) {
+  const g = id => document.getElementById(id);
+  const v = (el.value || "").trim(), box = g("dsPDropiInfo");
+  if (!v) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="ds-meta" style="margin-top:6px"><span class="spinner" style="width:10px;height:10px"></span> Leyendo el producto en De Rocha…</div>`;
+  try {
+    const r = await api("/dropship/leer-derocha", { method: "POST", body: JSON.stringify({ link: v }) });
+    el.value = r.link;
+    if (r.ya_existe && r.ya_existe !== (g("dsPDropi").dataset.self || "")) {
+      box.innerHTML = `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>Este producto de De Rocha ya está creado como <span class="ds-sku">${esc(r.ya_existe)}</span>.</div></div>`;
+      return;
+    }
+    const sk = g("dsPSku");
+    if (!r.leido) {
+      box.innerHTML = `<div class="ds-alert" style="margin-top:8px"><span class="ic">ℹ️</span><div>Link de De Rocha reconocido (código <b>${esc(r.ref)}</b>), pero no se pudo leer la página (${esc(r.error || "")}). Escribe el nombre y el costo a mano: el SKU se arma con el nombre.</div></div>`;
+      return;
+    }
+    if (r.nombre && !g("dsPNom").value.trim()) g("dsPNom").value = r.nombre;
+    if (r.precio && !g("dsPCosto").value) g("dsPCosto").value = r.precio;
+    if (sk && !sk.value.trim()) sk.value = dsSkuSugerido(r.nombre, "DR");
+    box.innerHTML = `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span>
+      ${r.foto ? `<img src="${esc(r.foto)}" style="width:42px;height:42px;object-fit:cover;border-radius:8px;flex:none">` : ""}<div>
+      <b>${esc(r.nombre)}</b><br>
+      <span class="ds-meta">De Rocha · código ${esc(r.ref)} · Precio: <b>${r.precio ? cop(r.precio) : "—"}</b> · Stock: <b>no lo muestra</b> (opcional)</span></div></div>`;
+  } catch (e) { box.innerHTML = `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>${esc(e.message)}</div></div>`; }
+}
+
+// Si el nombre se escribe a mano (De Rocha sin lectura), sugiere el SKU.
+function dsNomInput() {
+  const g = id => document.getElementById(id), sk = g("dsPSku");
+  if (!sk || !g("dsPTipo") || g("dsPTipo").value !== "derocha") return;   // Dropi: sin cambios
+  if (!sk.value.trim() || sk.dataset.auto === "1") {
+    sk.value = dsSkuSugerido(g("dsPNom").value, "DR");
+    sk.dataset.auto = "1";
+  }
+}
 
 async function dsLeerDropi(el) {
   const g = id => document.getElementById(id);
@@ -428,20 +503,23 @@ async function dsLeerML(el) {
 function dsProductoModal(sku) {
   const p = sku ? (DS.productos || []).find(x => x.sku === sku) : null;
   const isNew = !p;
+  const dsTipo = p && p.proveedor_tipo === "derocha" ? "derocha" : "dropi";
   openModal(`<h3>${isNew ? "Nuevo producto dropshipping" : "Editar producto"}</h3>
-    <div class="sub">${isNew ? "Pega el link de Dropi que envía el proveedor y el de la publicación: el resto se llena solo." : `<span class="ds-sku">${esc(p.sku)}</span>`}</div>
+    <div class="sub">${isNew ? "Pega el link del producto (Dropi o De Rocha) y el de la publicación: el resto se llena solo." : `<span class="ds-sku">${esc(p.sku)}</span>${p.proveedor_tipo === "derocha" ? ' <span class="ds-pill v">De Rocha</span>' : ""}`}</div>
     <div class="ds-form">
-      <div class="full"><label>① Link del producto en Dropi <span class="ds-meta" style="font-weight:400">(el que envía el proveedor)</span></label>
-        <input id="dsPLink" class="field" placeholder="https://app.dropi.co/dashboard/product-details/1866621/…" value="${esc(p ? (p.link_dropi || "") : "")}"
-          onpaste="setTimeout(()=>dsLeerDropi(this),30)" oninput="dsLinkDebounce(this)">
+      <div class="full"><label>① Link del producto <span class="ds-meta" style="font-weight:400">(Dropi o De Rocha · derocha.com.co)</span></label>
+        <input id="dsPLink" class="field" placeholder="https://app.dropi.co/dashboard/product-details/1866621/…  ó  https://derocha.com.co/…/producto-b3fc31/" value="${esc(p ? (dsTipo === "derocha" ? (p.link_derocha || "") : (p.link_dropi || "")) : "")}"
+          onpaste="setTimeout(()=>dsLeerLink(this),30)" oninput="dsLinkDebounce(this)">
         <input id="dsPDropi" type="hidden" value="${esc(p && p.dropi_id ? p.dropi_id : "")}" data-self="${esc(p ? p.sku : "")}">
+        <input id="dsPTipo" type="hidden" value="${dsTipo}">
         <div id="dsPDropiInfo"></div></div>
       <div class="full"><label>② Publicaciones donde se vende <span class="ds-meta" style="font-weight:400">(pega el link; la cuenta se detecta sola)</span></label><div id="dsPItems">${dsItemsRows(p ? p.ml_items : [])}</div>
         <button class="ds-btn sm ghost" style="margin-top:2px" onclick="document.getElementById('dsPItems').insertAdjacentHTML('beforeend',dsItemsRows([]))">＋ Otra publicación</button></div>
-      ${isNew ? `<div><label>SKU</label><input id="dsPSku" class="field" placeholder="Se sugiere solo" style="text-transform:uppercase"><div class="hint">Empieza por DS-. Ponlo igual en la publicación de ML.</div></div>` : ""}
-      <div class="${isNew ? "" : "full"}"><label>Nombre</label><input id="dsPNom" class="field" value="${esc(p ? p.nombre : "")}"></div>
-      <div><label>Costo por unidad <span class="ds-meta" style="font-weight:400">(lo que te cobra el proveedor)</span></label><input id="dsPCosto" class="field" type="number" min="0" value="${p ? p.costo : ""}"><div class="hint">Se llena con el precio de Dropi; cámbialo si el proveedor te cobra otro.</div></div>
-      <div><label>Proveedor / bodega en Dropi</label><input id="dsPProv" class="field" placeholder="Se llena con la bodega de Dropi (puedes corregirlo)" value="${esc(p ? p.proveedor_dropi || "" : "")}"></div>
+      ${isNew ? `<div><label>SKU</label><input id="dsPSku" class="field" placeholder="Se sugiere solo" style="text-transform:uppercase" oninput="this.dataset.auto=''"><div class="hint">Empieza por DS- (De Rocha: DS-DR-). Ponlo igual en la publicación de ML.</div></div>` : ""}
+      <div class="${isNew ? "" : "full"}"><label>Nombre</label><input id="dsPNom" class="field" value="${esc(p ? p.nombre : "")}" ${isNew ? 'oninput="dsNomInput()"' : ""}></div>
+      <div><label>Costo por unidad <span class="ds-meta" style="font-weight:400">(lo que te cobra el proveedor)</span></label><input id="dsPCosto" class="field" type="number" min="0" value="${p ? p.costo : ""}"><div class="hint" id="dsPCostoHint">${dsTipo === "derocha" ? "Se llena con el precio de De Rocha; cámbialo si te cobran otro." : "Se llena con el precio de Dropi; cámbialo si el proveedor te cobra otro."}</div></div>
+      ${isNew ? `<div id="dsPStockBox" style="display:none"><label>Stock inicial <span class="ds-meta" style="font-weight:400">(opcional)</span></label><input id="dsPStock" class="field" type="number" min="0" placeholder="Vacío = sin stock"><div class="hint">De Rocha no muestra inventario. Vacío: se registra igual y el motor <b>no toca</b> el stock de sus publicaciones en ML (lo manejas allá). Con un número, el motor lo maneja como en Dropi.</div></div>` : ""}
+      <div><label id="dsPProvLbl">${dsTipo === "derocha" ? "Proveedor" : "Proveedor / bodega en Dropi"}</label><input id="dsPProv" class="field" placeholder="Se llena con la bodega de Dropi (puedes corregirlo)" value="${esc(p ? p.proveedor_dropi || "" : "")}"></div>
       <div><label>Colchón propio (%)</label><input id="dsPCol" class="field" type="number" min="0" max="90" placeholder="${dsN(DS.cfg.colchon_pct)} (general)" value="${p && p.colchon_pct != null ? p.colchon_pct : ""}"><div class="hint">Vacío = usa el general.</div></div>
       ${!isNew ? `<div><label>Reclamos por calidad</label><input id="dsPRec" class="field" type="number" min="0" value="${p.reclamos_calidad || 0}"></div>
       <div><label>Estado</label><select id="dsPEst" class="field" ${p.estado === "migrado" ? "disabled" : ""}><option value="activo" ${p.estado === "activo" ? "selected" : ""}>Activo (se publica)</option><option value="pausado" ${p.estado === "pausado" ? "selected" : ""}>Pausado (publica 0)</option>${p.estado === "migrado" ? '<option selected>En Bodega Bogotá</option>' : ""}</select></div>` : ""}
@@ -466,17 +544,29 @@ async function dsProductoSave(sku) {
     acct: r.querySelector(".ds-it-acct").value,
     item_id: dsMco(r.querySelector(".ds-it-id").value)
   })).filter(x => x.item_id);
+  const linkV = g("dsPLink").value.trim();
+  const esDR = (g("dsPTipo") && g("dsPTipo").value === "derocha") || dsEsDerocha(linkV);
   const body = {
     nombre: g("dsPNom").value.trim(), costo: parseFloat(g("dsPCosto").value || "0") || 0,
     dropi_id: g("dsPDropi").value.trim() || null, proveedor_dropi: g("dsPProv").value.trim(),
-    link_dropi: (g("dsPLink").value.trim().startsWith("http") ? g("dsPLink").value.trim() : ""),
+    link_dropi: (linkV.startsWith("http") ? linkV : ""),
     ml_items: items, notas: g("dsPNotas").value,
   };
+  if (esDR) {
+    if (!dsEsDerocha(linkV)) return alert("Pega el link del producto de De Rocha (derocha.com.co).");
+    delete body.dropi_id; delete body.link_dropi;
+    body.link_derocha = linkV;
+    if (!sku) {
+      body.proveedor_tipo = "derocha";
+      const st = g("dsPStock") ? g("dsPStock").value.trim() : "";
+      if (st !== "") body.stock_inicial = Math.max(0, parseInt(st, 10) || 0);
+    }
+  }
   const col = g("dsPCol").value.trim();
   if (!body.nombre) return alert("El nombre es obligatorio.");
   try {
     if (!sku) {
-      body.sku = g("dsPSku").value.trim();
+      body.sku = g("dsPSku").value.trim() || (esDR ? dsSkuSugerido(body.nombre, "DR") : "");
       if (!body.sku) return alert("El SKU es obligatorio.");
       if (col !== "") body.colchon_pct = parseFloat(col);
       await api("/dropship/productos", { method: "POST", body: JSON.stringify(body) });

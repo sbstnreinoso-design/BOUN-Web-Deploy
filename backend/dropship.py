@@ -216,6 +216,8 @@ def disp_for(codigo: str):
             cfg = get_cfg()
             m = {}
             for p in get_productos():
+                if es_derocha(p) and p.get("stock_proveedor") is None:
+                    continue   # De Rocha sin stock: el motor no toca sus publicaciones
                 if p.get("estado") in ("activo", "pausado"):
                     m[(p.get("sku") or "").upper()] = publicable(p, cfg)
             _DISP_CACHE.update({"ts": now, "map": m})
@@ -425,6 +427,72 @@ def ml_item_from(texto: str) -> str:
         return "MCO" + m.group(1)
     m = re.fullmatch(r"\s*(\d{6,})\s*", t)
     return ("MCO" + m.group(1)) if m else ""
+
+
+# ── De Rocha (derocha.com.co) · segundo proveedor ────────────────────────────
+# Su catálogo no expone stock: el producto se registra igual y su inventario es
+# opcional. Mientras no tenga stock cargado, el motor NO toca sus publicaciones.
+
+_DR_RE = re.compile(r"(?:https?://)?(?:www\.)?derocha\.(com\.co|ecometri\.shop)"
+                    r"/(\d+)/([a-z0-9][a-z0-9-]*?)-([0-9a-f]{6})/?(?:[?#].*)?$", re.I)
+
+
+def es_derocha(p: dict) -> bool:
+    return (p or {}).get("proveedor_tipo") == "derocha"
+
+
+def derocha_ref_from(texto: str):
+    """Link de producto de De Rocha → (ref, link normalizado). ref = código
+    corto del final del link (…-b3fc31/). ("", "") si no es un link válido."""
+    t = (texto or "").strip()
+    m = _DR_RE.search(t)
+    if not m:
+        return "", ""
+    dom, tienda, slug, ref = m.group(1).lower(), m.group(2), m.group(3).lower(), m.group(4).lower()
+    return ref, "https://derocha.%s/%s/%s-%s/" % (dom, tienda, slug, ref)
+
+
+def es_link_derocha(texto: str) -> bool:
+    return bool(re.search(r"derocha\.(?:com\.co|ecometri\.shop)", texto or "", re.I))
+
+
+def derocha_fetch(link: str) -> dict:
+    """Lee nombre, precio y foto de la página del producto (meta og:title =
+    "NOMBRE - COP 150.000"). Nunca lanza: devuelve ok=False con el error."""
+    import html as _html
+    try:
+        r = requests.get(link, timeout=12, headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
+            "Accept-Language": "es-CO,es;q=0.9"})
+    except Exception as e:
+        return {"ok": False, "error": "no se pudo abrir De Rocha (%s)" % type(e).__name__}
+    if r.status_code != 200:
+        return {"ok": False, "error": "De Rocha respondió %s" % r.status_code}
+    h = r.text or ""
+
+    def meta(prop):
+        m = re.search(r'<meta[^>]+(?:property|name)=["\']%s["\'][^>]*content=["\']([^"\']*)' % re.escape(prop), h, re.I) \
+            or re.search(r'<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:property|name)=["\']%s["\']' % re.escape(prop), h, re.I)
+        return _html.unescape(m.group(1)).strip() if m else ""
+
+    titulo = meta("og:title")
+    if not titulo:
+        m = re.search(r"<title[^>]*>(.*?)</title>", h, re.I | re.S)
+        titulo = _html.unescape(m.group(1)).strip() if m else ""
+    nombre, precio = titulo, None
+    m = re.match(r"^(.*?)\s*[-–|]\s*COP\s*\$?\s*([\d.,]+)\s*$", titulo, re.I)
+    if m:
+        nombre = m.group(1).strip()
+        precio = _int(re.sub(r"[.,]", "", m.group(2)), 0) or None
+    if not precio:
+        m = re.search(r"COP\s*\$?\s*([\d]{1,3}(?:[.,]\d{3})+)", h)
+        if m:
+            precio = _int(re.sub(r"[.,]", "", m.group(1)), 0) or None
+    if not nombre:
+        return {"ok": False, "error": "la página no trae el nombre del producto"}
+    return {"ok": True, "nombre": nombre[:120], "precio": precio,
+            "foto": meta("og:image")}
 
 
 _DROPI_COMBO = {}   # combinación base/cabecera/ruta que ya funcionó
@@ -841,6 +909,10 @@ def ensure_inventory(p: dict) -> dict:
     """Crea (si falta) el producto DS-… en inventory_products y vincula sus
     publicaciones para que el motor de stock y el Mapeo lo reconozcan."""
     from urllib.parse import quote
+    if es_derocha(p) and p.get("stock_proveedor") is None:
+        # Sin stock cargado no entra al motor (si entrara, publicaría 0 y
+        # pausaría las publicaciones). Se maneja a mano en ML hasta cargar stock.
+        return {"ok": True, "omitido": "De Rocha sin stock: fuera del motor"}
     sku = p["sku"]
     rows = db._sb_get("inventory_products?code=eq.%s&select=id,name,cost_product"
                       % quote(sku, safe="")) or []
@@ -856,7 +928,8 @@ def ensure_inventory(p: dict) -> dict:
         pid = r.get("id")
         if pid:
             db.inv_update_product(pid, {"owner": "dropshipping",
-                                        "notes": "Dropshipping · %s" % get_cfg()["proveedor"]})
+                                        "notes": "Dropshipping · %s" % (
+                                            "De Rocha" if es_derocha(p) else get_cfg()["proveedor"])})
     links = 0
     for it in p.get("ml_items") or []:
         iid = (it.get("item_id") or "").strip().upper()
@@ -926,6 +999,8 @@ def resumen() -> dict:
         ok_r = reclamos == 0
         q = dict(p)
         q.update({
+            "proveedor_tipo": "derocha" if es_derocha(p) else "dropi",
+            "sin_control": es_derocha(p) and p.get("stock_proveedor") is None,
             "publicable": publicable(p, cfg),
             "colchon_efectivo": (p.get("colchon_pct") if p.get("colchon_pct") not in (None, "")
                                  else cfg["colchon_pct"]),
@@ -944,6 +1019,9 @@ def resumen() -> dict:
             ganadores.append(p["sku"])
 
     activos = [q for q in out_prods if q.get("estado") == "activo"]
+    vigentes = [q for q in out_prods if q.get("estado") != "migrado"]
+    pub_dr = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "derocha")
+    pub_dp = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] != "derocha")
     v30 = [v for v in ventas if v["cuenta"] and (_parse_fecha(v.get("fecha")) or hace30) >= hace30]
     return {
         "cfg": cfg, "tarifas": tarifas,
@@ -963,7 +1041,12 @@ def resumen() -> dict:
             "bruto30": sum(v["bruto"] for v in v30),
             "sin_tarifa": sum(1 for v in ventas if v["sin_tarifa"] and v["cuenta"]),
             "por_despachar": sum(1 for v in ventas if v.get("estado") == "por despachar"),
-            "sin_stock": sum(1 for q in activos if q["publicable"] <= 0),
+            "sin_stock": sum(1 for q in activos if q["publicable"] <= 0 and not q["sin_control"]),
+            "sin_control": sum(1 for q in activos if q["sin_control"]),
+            "publicaciones": pub_dp + pub_dr,
+            "pub_dropi": pub_dp, "pub_derocha": pub_dr,
+            "prod_dropi": sum(1 for q in vigentes if q["proveedor_tipo"] != "derocha"),
+            "prod_derocha": sum(1 for q in vigentes if q["proveedor_tipo"] == "derocha"),
         },
     }
 
@@ -1036,6 +1119,9 @@ class ProductoIn(BaseModel):
     colchon_pct: Optional[float] = None
     ml_items: List[MlItemIn] = []
     notas: Optional[str] = ""
+    proveedor_tipo: Optional[str] = "dropi"     # "dropi" | "derocha"
+    link_derocha: Optional[str] = ""
+    stock_inicial: Optional[int] = None         # opcional (De Rocha no muestra stock)
 
 
 class ProductoPatch(BaseModel):
@@ -1050,6 +1136,7 @@ class ProductoPatch(BaseModel):
     notas: Optional[str] = None
     estado: Optional[str] = None
     reclamos_calidad: Optional[int] = None
+    link_derocha: Optional[str] = None
 
 
 class StockIn(BaseModel):
@@ -1150,6 +1237,23 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                     "pistas": res.get("pistas") or []})
         return out
 
+    @r.post("/api/dropship/leer-derocha")
+    def ds_leer_derocha(data: dict, user: dict = Depends(admin)):
+        ref, link = derocha_ref_from(str(data.get("link") or ""))
+        if not ref:
+            raise HTTPException(400, "No reconocí ese link de De Rocha. Debe verse como "
+                                     "https://derocha.com.co/573132080895/nombre-del-producto-b3fc31/")
+        dup = next((p["sku"] for p in get_productos()
+                    if es_derocha(p) and (p.get("derocha_ref") or "") == ref), None)
+        out = {"ok": True, "ref": ref, "link": link, "ya_existe": dup}
+        res = derocha_fetch(link)
+        if not res.get("ok"):
+            out.update({"leido": False, "error": res.get("error")})
+            return out
+        out.update({"leido": True, "nombre": res["nombre"], "precio": res.get("precio"),
+                    "foto": res.get("foto") or ""})
+        return out
+
     @r.post("/api/dropship/leer-ml")
     def ds_leer_ml(data: dict, user: dict = Depends(admin)):
         iid = ml_item_from(str(data.get("link") or ""))
@@ -1185,9 +1289,20 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         sku = re.sub(r"\s+", "-", data.sku.strip().upper())
         if not sku.startswith("DS-"):
             sku = "DS-" + sku
+        dr = (data.proveedor_tipo or "") == "derocha"
+        dr_ref, dr_link = derocha_ref_from(data.link_derocha or "") if dr else ("", "")
+        if dr:
+            if not dr_ref:
+                raise HTTPException(400, "Falta un link válido de De Rocha (derocha.com.co).")
+            if not sku.startswith("DS-DR-"):
+                sku = "DS-DR-" + sku[3:]
         prods = get_productos()
         if _find(prods, sku):
             raise HTTPException(400, "El SKU %s ya existe en dropshipping." % sku)
+        if dr:
+            dup = next((x["sku"] for x in prods if es_derocha(x) and x.get("derocha_ref") == dr_ref), None)
+            if dup:
+                raise HTTPException(400, "Ese producto de De Rocha ya está creado como %s." % dup)
         p = {"sku": sku, "nombre": data.nombre.strip(), "costo": _int(data.costo),
              "dropi_id": (str(data.dropi_id).strip() or None) if data.dropi_id else None,
              "proveedor_dropi": data.proveedor_dropi or "",
@@ -1200,6 +1315,14 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
              "costos_hist": []}
         if p["dropi_id"] and not p["link_dropi"]:
             p["link_dropi"] = "https://app.dropi.co/dashboard/product-details/%s/x" % p["dropi_id"]
+        if dr:
+            p.update({"proveedor_tipo": "derocha", "derocha_ref": dr_ref,
+                      "link_derocha": dr_link, "dropi_id": None, "link_dropi": "",
+                      "proveedor_dropi": data.proveedor_dropi or "De Rocha"})
+            if data.stock_inicial is not None and str(data.stock_inicial) != "":
+                p.update({"stock_proveedor": max(0, int(data.stock_inicial)),
+                          "stock_ts": _iso(), "stock_fuente": "manual",
+                          "stock_por": user.get("username", "")})
         prods.append(p)
         _save_productos(prods)
         inv = ensure_inventory(p)
@@ -1217,6 +1340,14 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                 {"fecha": _iso(), "antes": p.get("costo"), "despues": _int(d["costo"]),
                  "por": user.get("username", "")})
             p["costo"] = _int(d["costo"])
+        if es_derocha(p):
+            d.pop("dropi_id", None)
+            d.pop("link_dropi", None)
+            if d.get("link_derocha"):
+                ref, link = derocha_ref_from(d["link_derocha"])
+                if not ref:
+                    raise HTTPException(400, "Ese link no es de un producto de De Rocha.")
+                p["derocha_ref"], p["link_derocha"] = ref, link
         for k in ("nombre", "proveedor_dropi", "link_dropi", "notas"):
             if k in d and d[k] is not None:
                 p[k] = d[k]
@@ -1253,6 +1384,11 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         p["stock_fuente"] = "manual"
         p["stock_por"] = user.get("username", "")
         _save_productos(prods)
+        if es_derocha(p) and p.get("estado") != "migrado":
+            try:
+                ensure_inventory(p)   # primer stock de De Rocha: entra al motor
+            except Exception:
+                pass
         _propagar_cambios([p["sku"]])
         return {"ok": True, "publicable": publicable(p)}
 
