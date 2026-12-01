@@ -650,7 +650,20 @@ def sync_stock() -> dict:
             if "limitó" in (r.get("error") or ""):
                 break   # Dropi pidió esperar: se reintenta en el próximo ciclo
         time.sleep(6)   # espaciado para no disparar el límite de Dropi
-    _save_productos(prods)
+    # Guardar SOLO los campos de stock sobre la versión ACTUAL de los productos:
+    # la lectura tarda ~1 min y en ese tiempo alguien pudo editar un producto
+    # (publicaciones, costo…); guardar la copia vieja borraba esos cambios.
+    campos = ("stock_proveedor", "stock_ts", "stock_fuente", "stock_error",
+              "precio_dropi", "proveedor_dropi")
+    with _LOCK:
+        actuales = get_productos()
+        for p in cola:
+            q = _find(actuales, p["sku"])
+            if q is not None:
+                for c in campos:
+                    if c in p:
+                        q[c] = p[c]
+        _save_productos(actuales)
     _propagar_cambios(cambios)
     return {"ok": errores == 0, "leidos": leidos, "errores": errores,
             "cambios": cambios}
@@ -821,7 +834,7 @@ def calc_venta(v: dict) -> dict:
     return v
 
 
-def sync_ventas() -> dict:
+def sync_ventas(full: bool = False) -> dict:
     cfg = get_cfg()
     prods = get_productos()
     tarifas = get_tarifas()
@@ -834,7 +847,7 @@ def sync_ventas() -> dict:
     except Exception:
         desde = datetime.fromisoformat(DEF_CFG["desde"]).replace(tzinfo=TZ)
     # Incremental: relee desde 3 días antes de la última lectura completa.
-    last = estado.get("ventas_hasta")
+    last = None if full else estado.get("ventas_hasta")
     if last:
         try:
             desde = max(desde, datetime.fromisoformat(last) - timedelta(days=3))
@@ -1060,7 +1073,7 @@ def alertas_count() -> int:
         return 0
 
 
-def run_sync(stock=True, ventas=True) -> dict:
+def run_sync(stock=True, ventas=True, full=False) -> dict:
     """Sincronización completa (con candado para no correr dos a la vez)."""
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"ok": False, "busy": True}
@@ -1075,7 +1088,7 @@ def run_sync(stock=True, ventas=True) -> dict:
         if stock:
             out["stock"] = sync_stock()
         if ventas:
-            out["ventas"] = sync_ventas()
+            out["ventas"] = sync_ventas(full=full)
         st = _get(K_SYNC, {}) or {}
         st["ultimo"] = _iso()
         if stock:
@@ -1207,11 +1220,13 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         return {"count": alertas_count()}
 
     @r.post("/api/dropship/sync")
-    def ds_sync(stock: bool = True, ventas: bool = True,
+    def ds_sync(stock: bool = True, ventas: bool = True, full: bool = False,
                 user: dict = Depends(current_user)):
         if _SYNC_LOCK.locked():
             return {"ok": True, "busy": True}
-        threading.Thread(target=run_sync, kwargs={"stock": stock, "ventas": ventas},
+        # full=True relee las ventas desde el inicio (no solo los últimos 3 días)
+        threading.Thread(target=run_sync, kwargs={"stock": stock, "ventas": ventas,
+                                                  "full": full},
                          daemon=True).start()
         return {"ok": True, "started": True}
 
@@ -1366,9 +1381,18 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
             p["reclamos_calidad"] = max(0, int(d["reclamos_calidad"]))
         if d.get("estado") in ("activo", "pausado"):
             p["estado"] = d["estado"]
+        nueva_pub = False
         if "ml_items" in d and d["ml_items"] is not None:
-            p["ml_items"] = _clean_items(d["ml_items"])
+            nuevos = _clean_items(d["ml_items"])
+            nueva_pub = {x["item_id"] for x in nuevos} - {x.get("item_id") for x in (p.get("ml_items") or [])}
+            p["ml_items"] = nuevos
         _save_productos(prods)
+        if nueva_pub:
+            # Publicación recién vinculada: relee TODAS las ventas (las viejas
+            # de esa publicación no entraban con la lectura incremental).
+            st = _get(K_SYNC, {}) or {}
+            st.pop("ventas_hasta", None)
+            _put(K_SYNC, st)
         inv = ensure_inventory(p) if p.get("estado") != "migrado" else None
         _propagar_cambios([p["sku"]])
         return {"ok": True, "inventario": inv}
