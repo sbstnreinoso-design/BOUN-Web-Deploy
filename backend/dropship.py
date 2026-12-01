@@ -1150,6 +1150,7 @@ class ProductoPatch(BaseModel):
     estado: Optional[str] = None
     reclamos_calidad: Optional[int] = None
     link_derocha: Optional[str] = None
+    aplicar_costo_ventas: Optional[bool] = None   # pasar el costo nuevo a las ventas ya registradas
 
 
 class StockIn(BaseModel):
@@ -1387,6 +1388,19 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
             nueva_pub = {x["item_id"] for x in nuevos} - {x.get("item_id") for x in (p.get("ml_items") or [])}
             p["ml_items"] = nuevos
         _save_productos(prods)
+        ventas_act = 0
+        if d.get("aplicar_costo_ventas"):
+            # El costo de cada venta queda congelado al registrarla; con esta
+            # opción se reemplaza por el costo actual del producto (p. ej. para
+            # cuadrar con la factura del proveedor).
+            with _LOCK:
+                ventas = _get(K_VENTAS, {}) or {}
+                for v in ventas.values():
+                    if (v.get("sku") or "").upper() == p["sku"].upper() and \
+                            _int(v.get("costo_u"), -1) != _int(p.get("costo")):
+                        v["costo_u"] = _int(p.get("costo"))
+                        ventas_act += 1
+                _put(K_VENTAS, ventas)
         if nueva_pub:
             # Publicación recién vinculada: relee TODAS las ventas (las viejas
             # de esa publicación no entraban con la lectura incremental).
@@ -1395,7 +1409,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
             _put(K_SYNC, st)
         inv = ensure_inventory(p) if p.get("estado") != "migrado" else None
         _propagar_cambios([p["sku"]])
-        return {"ok": True, "inventario": inv}
+        return {"ok": True, "inventario": inv, "ventas_actualizadas": ventas_act}
 
     @r.post("/api/dropship/productos/{sku}/stock")
     def ds_stock_manual(sku: str, data: StockIn, user: dict = Depends(current_user)):
