@@ -190,6 +190,94 @@ def _find(prods, sku):
     return None
 
 
+# ── Productos que comparten link del proveedor ──────────────────────────────
+# Un mismo producto de Dropi/De Rocha puede venderse como varios productos de
+# la app (p. ej. un masajeador "para mascotas" y otro "para personas"): cada uno
+# con su SKU, nombre, publicaciones, ventas y utilidad, pero el STOCK es uno solo
+# (la misma bodega del proveedor). Los campos de abajo se mantienen iguales en
+# todo el grupo.
+_CAMPOS_STOCK = ("stock_proveedor", "stock_ts", "stock_fuente", "stock_error",
+                 "stock_por", "precio_dropi")
+
+
+def fuente_key(p: dict) -> str:
+    """Identificador del producto en el proveedor ('' si no tiene link)."""
+    p = p or {}
+    if es_derocha(p):
+        ref = (p.get("derocha_ref") or "").strip().lower()
+        return ("dr:" + ref) if ref else ""
+    did = str(p.get("dropi_id") or "").strip()
+    return ("dp:" + did) if did else ""
+
+
+def hermanos(prods, p, incluir_migrados=False):
+    """Otros productos de la app que usan el mismo link del proveedor."""
+    k = fuente_key(p)
+    if not k:
+        return []
+    return [q for q in prods if q is not p and fuente_key(q) == k
+            and (incluir_migrados or q.get("estado") != "migrado")]
+
+
+def _copiar_stock(origen: dict, destinos) -> None:
+    for q in destinos:
+        for c in _CAMPOS_STOCK:
+            if c in origen:
+                q[c] = origen[c]
+
+
+_SKU_OK = re.compile(r"^DS-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+
+
+def limpiar_sku(raw: str, derocha: bool = False) -> str:
+    """SKU válido: DS-… (De Rocha DS-DR-…), solo letras, números y guiones.
+    Nunca un link (con '/' en el SKU fallaban las peticiones para editarlo)."""
+    s = (raw or "").strip().upper()
+    if re.search(r"HTTPS?:|WWW\.|/|\.(?:COM|CO|SHOP)\b", s):
+        raise HTTPException(400, "El SKU no puede ser un link. Usa algo como DS-DR-SILLA-BANO-BEBE.")
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = re.sub(r"[\s_./]+", "-", s)
+    s = re.sub(r"[^A-Z0-9-]", "", s)
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    if not s.startswith("DS-") and s != "DS":
+        s = "DS-" + s
+    if derocha and not s.startswith("DS-DR-"):
+        s = "DS-DR-" + s[3:]
+    if not derocha and s.startswith("DS-DR-"):
+        s = "DS-" + s[6:]
+    s = s[:40].rstrip("-")
+    if not _SKU_OK.match(s) or s in ("DS", "DS-DR"):
+        raise HTTPException(400, "SKU inválido. Debe verse como DS-ALM-CERVICAL (De Rocha: DS-DR-…).")
+    return s
+
+
+def sku_desde_nombre(nombre: str, derocha: bool = False) -> str:
+    """Igual que la sugerencia del formulario: DS-[DR-]PAL-PALABRA-PALABRA."""
+    stop = {"DE", "PARA", "CON", "Y", "EL", "LA", "LOS", "LAS", "EN", "POR", "UN",
+            "UNA", "DEL", "AL"}
+    t = unicodedata.normalize("NFD", (nombre or "").upper())
+    t = "".join(ch for ch in t if unicodedata.category(ch) != "Mn")
+    if re.search(r"HTTPS?:|/", t):
+        t = ""
+    w = [x for x in re.sub(r"[^A-Z0-9 ]", " ", t).split() if x and x not in stop]
+    if not w:
+        return ""
+    partes = [w[0][:3]] + [x[:7] for x in w[1:3]]
+    return "DS-" + ("DR-" if derocha else "") + "-".join(partes)
+
+
+def sku_libre(base: str, prods, excluir=None) -> str:
+    """base si está libre; si no base-2, base-3…"""
+    usados = {(q.get("sku") or "").upper() for q in prods if q is not excluir}
+    if base.upper() not in usados:
+        return base
+    n = 2
+    while ("%s-%d" % (base, n)).upper() in usados:
+        n += 1
+    return "%s-%d" % (base, n)
+
+
 def publicable(p: dict, cfg: dict = None) -> int:
     """Unidades que se pueden publicar: stock del proveedor menos el colchón
     (pct con mínimo de unidades). 0 si el producto no está activo o no hay
@@ -252,10 +340,18 @@ def on_sale(codigo: str, cantidad: int):
         p = _find(prods, codigo)
         if not p:
             return None
+        grupo = hermanos(prods, p)
         if p.get("stock_proveedor") is not None:
             p["stock_proveedor"] = max(0, _int(p["stock_proveedor"]) - int(cantidad))
+            _copiar_stock(p, grupo)   # mismo stock del proveedor para todo el grupo
         _save_productos(prods)
-        return publicable(p)
+        disp = publicable(p)
+        otros = [q["sku"] for q in grupo]
+    # El motor propaga `codigo`; los productos que comparten el link también
+    # bajan su disponible en sus propias publicaciones.
+    if otros:
+        _propagar_cambios(otros)
+    return disp
 
 
 # ── Zonas / tarifas Flex del proveedor ───────────────────────────────────────
@@ -625,8 +721,17 @@ def sync_stock() -> dict:
     leidos, errores, cambios = 0, 0, []
     # Dropi limita ~10 consultas seguidas: por ciclo se leen como máximo 8,
     # empezando por las que llevan más tiempo sin leerse (rotación).
-    cola = sorted([p for p in prods if p.get("estado") != "migrado" and p.get("dropi_id")],
-                  key=lambda x: (x.get("stock_fuente") == "dropi", x.get("stock_ts") or ""))[:8]
+    cand = sorted([p for p in prods if p.get("estado") != "migrado" and p.get("dropi_id")],
+                  key=lambda x: (x.get("stock_fuente") == "dropi", x.get("stock_ts") or ""))
+    cola, vistos = [], set()
+    for p in cand:   # un solo llamado por link de Dropi (aunque lo usen varios productos)
+        k = str(p["dropi_id"]).strip()
+        if k in vistos:
+            continue
+        vistos.add(k)
+        cola.append(p)
+        if len(cola) >= 8:
+            break
     for p in cola:
         antes = publicable(p, cfg)
         r = dropi_fetch(p["dropi_id"], token, cfg.get("dropi_base"))
@@ -642,6 +747,9 @@ def sync_stock() -> dict:
                 p["proveedor_dropi"] = r["proveedor"]   # solo si estaba vacío (no pisa lo editado)
             if publicable(p, cfg) != antes:
                 cambios.append(p["sku"])
+            for q in hermanos(prods, p):     # el grupo cambia igual que p
+                if publicable(q, cfg) != publicable(dict(q, **{c: p[c] for c in _CAMPOS_STOCK if c in p}), cfg):
+                    cambios.append(q["sku"])
         else:
             errores += 1
             p["stock_error"] = r.get("error") or "error"
@@ -658,11 +766,14 @@ def sync_stock() -> dict:
     with _LOCK:
         actuales = get_productos()
         for p in cola:
-            q = _find(actuales, p["sku"])
-            if q is not None:
-                for c in campos:
-                    if c in p:
-                        q[c] = p[c]
+            k = str(p["dropi_id"]).strip()
+            # todos los productos (vigentes) que usan ese mismo link de Dropi
+            for q in actuales:
+                if q.get("estado") != "migrado" and not es_derocha(q) and \
+                        str(q.get("dropi_id") or "").strip() == k:
+                    for c in campos:
+                        if c in p:
+                            q[c] = p[c]
         _save_productos(actuales)
     _propagar_cambios(cambios)
     return {"ok": errores == 0, "leidos": leidos, "errores": errores,
@@ -1026,6 +1137,7 @@ def resumen() -> dict:
             "dias_cobertura": (round(publicable(p, cfg) / (s["u30"] / 30.0))
                                if s["u30"] else None),
         })
+        q["comparte_con"] = [h["sku"] for h in hermanos(prods, p)] if p.get("estado") != "migrado" else []
         q.pop("costos_hist", None)
         out_prods.append(q)
         if q["ganador"]:
@@ -1045,8 +1157,9 @@ def resumen() -> dict:
         "kpis": {
             "saldo": total_debe - pagado, "total_debe": total_debe,
             "pagado": pagado,
-            "stock_total": sum(_int(q.get("stock_proveedor")) for q in activos),
-            "publicable_total": sum(q["publicable"] for q in activos),
+            # un solo conteo por link del proveedor (el stock es compartido)
+            "stock_total": sum(_int(q.get("stock_proveedor")) for q in _unicos(activos)),
+            "publicable_total": sum(q["publicable"] for q in _unicos(activos)),
             "activos": len(activos), "productos": len(out_prods),
             "unid30": sum(v["qty"] for v in v30),
             "ventas30": len(v30),
@@ -1062,6 +1175,16 @@ def resumen() -> dict:
             "prod_derocha": sum(1 for q in vigentes if q["proveedor_tipo"] == "derocha"),
         },
     }
+
+
+def _unicos(prods):
+    out, vistos = [], set()
+    for q in prods:
+        k = fuente_key(q) or ("sku:" + q["sku"])
+        if k not in vistos:
+            vistos.add(k)
+            out.append(q)
+    return out
 
 
 def alertas_count() -> int:
@@ -1103,6 +1226,10 @@ def run_sync(stock=True, ventas=True, full=False) -> dict:
 
 def _loop():
     time.sleep(90)
+    try:
+        arreglar_skus_invalidos()
+    except Exception:
+        pass
     while True:
         try:
             cfg = get_cfg()
@@ -1113,6 +1240,61 @@ def _loop():
             time.sleep(max(5, _int(cfg.get("sync_min"), 15)) * 60)
         except Exception:
             time.sleep(600)
+
+
+# ── Cambio de SKU ────────────────────────────────────────────────────────────
+
+def renombrar_sku(viejo: str, nuevo: str) -> dict:
+    """Cambia el SKU de un producto dropshipping en todos lados: el producto,
+    sus ventas registradas y el código del inventario central (motor/Mapeo).
+    Las publicaciones siguen vinculadas por su MCO."""
+    from urllib.parse import quote
+    with _LOCK:
+        prods = get_productos()
+        p = _find(prods, viejo)
+        if not p:
+            raise HTTPException(404, "No existe %s" % viejo)
+        if _find(prods, nuevo) and _find(prods, nuevo) is not p:
+            raise HTTPException(400, "El SKU %s ya existe en dropshipping." % nuevo)
+        rows_new = db._sb_get("inventory_products?code=eq.%s&select=id" % quote(nuevo, safe="")) or []
+        if rows_new:
+            raise HTTPException(400, "El código %s ya existe en el inventario central." % nuevo)
+        anterior = p["sku"]
+        rows = db._sb_get("inventory_products?code=eq.%s&select=id" % quote(anterior, safe="")) or []
+        inv_ok = None
+        for row in rows:
+            inv_ok = bool(db.inv_update_product(row["id"], {"code": nuevo}))
+        p["sku"] = nuevo
+        p.setdefault("skus_hist", []).append({"fecha": _iso(), "antes": anterior, "despues": nuevo})
+        _save_productos(prods)
+        ventas = _get(K_VENTAS, {}) or {}
+        n = 0
+        for v in ventas.values():
+            if (v.get("sku") or "").upper() == anterior.upper():
+                v["sku"] = nuevo
+                n += 1
+        if n:
+            _put(K_VENTAS, ventas)
+    return {"antes": anterior, "despues": nuevo, "ventas": n,
+            "inventario": inv_ok if rows else "sin fila"}
+
+
+def arreglar_skus_invalidos() -> list:
+    """SKUs viejos con caracteres no válidos (p. ej. un link de De Rocha con
+    '/'): se renombran con el nombre del producto, como los de Dropi."""
+    hechos = []
+    for p in list(get_productos()):
+        sku = p.get("sku") or ""
+        if _SKU_OK.match(sku):
+            continue
+        base = sku_desde_nombre(p.get("nombre") or "", derocha=es_derocha(p)) or \
+            ("DS-DR-PRODUCTO" if es_derocha(p) else "DS-PRODUCTO")
+        nuevo = sku_libre(base, get_productos(), excluir=p)
+        try:
+            hechos.append(renombrar_sku(sku, nuevo))
+        except Exception as e:
+            hechos.append({"antes": sku, "error": str(e)})
+    return hechos
 
 
 # ── API ──────────────────────────────────────────────────────────────────────
@@ -1151,6 +1333,7 @@ class ProductoPatch(BaseModel):
     reclamos_calidad: Optional[int] = None
     link_derocha: Optional[str] = None
     aplicar_costo_ventas: Optional[bool] = None   # pasar el costo nuevo a las ventas ya registradas
+    sku: Optional[str] = None                     # SKU nuevo (renombrar)
 
 
 class StockIn(BaseModel):
@@ -1237,8 +1420,12 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         if not pid:
             raise HTTPException(400, "No encontré el ID en ese link. Debe verse como …/product-details/1866621/…")
         token = db.get_setting(K_TOKEN, "")
-        dup = next((p["sku"] for p in get_productos() if str(p.get("dropi_id") or "") == pid), None)
-        out = {"ok": True, "dropi_id": pid, "ya_existe": dup,
+        prods = get_productos()
+        usan = [{"sku": p["sku"], "nombre": p.get("nombre") or ""} for p in prods
+                if not es_derocha(p) and str(p.get("dropi_id") or "") == pid
+                and p.get("estado") != "migrado"]
+        out = {"ok": True, "dropi_id": pid, "ya_existe": usan[0]["sku"] if usan else None,
+               "usan_link": usan,
                "link": "https://app.dropi.co/dashboard/product-details/%s/x" % pid}
         if not token:
             out.update({"leido": False, "error": "Falta el token de Dropi"})
@@ -1247,6 +1434,8 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         if not res.get("ok"):
             out.update({"leido": False, "error": res.get("error")})
             return out
+        base = sku_desde_nombre(res.get("nombre") or "")
+        out["sku_sugerido"] = sku_libre(base, prods) if base else ""
         out.update({"leido": True, "nombre": res.get("nombre"), "stock": res.get("stock"),
                     "precio": res.get("precio"), "sugerido": res.get("sugerido"),
                     "proveedor": res.get("proveedor"), "sku_dropi": res.get("sku_dropi"),
@@ -1259,15 +1448,20 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         if not ref:
             raise HTTPException(400, "No reconocí ese link de De Rocha. Debe verse como "
                                      "https://derocha.com.co/573132080895/nombre-del-producto-b3fc31/")
-        dup = next((p["sku"] for p in get_productos()
-                    if es_derocha(p) and (p.get("derocha_ref") or "") == ref), None)
-        out = {"ok": True, "ref": ref, "link": link, "ya_existe": dup}
+        prods = get_productos()
+        usan = [{"sku": p["sku"], "nombre": p.get("nombre") or ""} for p in prods
+                if es_derocha(p) and (p.get("derocha_ref") or "") == ref
+                and p.get("estado") != "migrado"]
+        out = {"ok": True, "ref": ref, "link": link,
+               "ya_existe": usan[0]["sku"] if usan else None, "usan_link": usan}
         res = derocha_fetch(link)
         if not res.get("ok"):
             out.update({"leido": False, "error": res.get("error")})
             return out
+        base = sku_desde_nombre(res["nombre"], derocha=True)
         out.update({"leido": True, "nombre": res["nombre"], "precio": res.get("precio"),
-                    "foto": res.get("foto") or ""})
+                    "foto": res.get("foto") or "",
+                    "sku_sugerido": sku_libre(base, prods) if base else ""})
         return out
 
     @r.post("/api/dropship/leer-ml")
@@ -1302,23 +1496,17 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
 
     @r.post("/api/dropship/productos")
     def ds_crear(data: ProductoIn, user: dict = Depends(admin)):
-        sku = re.sub(r"\s+", "-", data.sku.strip().upper())
-        if not sku.startswith("DS-"):
-            sku = "DS-" + sku
         dr = (data.proveedor_tipo or "") == "derocha"
         dr_ref, dr_link = derocha_ref_from(data.link_derocha or "") if dr else ("", "")
-        if dr:
-            if not dr_ref:
-                raise HTTPException(400, "Falta un link válido de De Rocha (derocha.com.co).")
-            if not sku.startswith("DS-DR-"):
-                sku = "DS-DR-" + sku[3:]
+        if dr and not dr_ref:
+            raise HTTPException(400, "Falta un link válido de De Rocha (derocha.com.co).")
+        sku = limpiar_sku(data.sku, derocha=dr)
         prods = get_productos()
         if _find(prods, sku):
-            raise HTTPException(400, "El SKU %s ya existe en dropshipping." % sku)
-        if dr:
-            dup = next((x["sku"] for x in prods if es_derocha(x) and x.get("derocha_ref") == dr_ref), None)
-            if dup:
-                raise HTTPException(400, "Ese producto de De Rocha ya está creado como %s." % dup)
+            raise HTTPException(400, "El SKU %s ya existe en dropshipping. Prueba con %s."
+                                % (sku, sku_libre(sku, prods)))
+        # Un link ya registrado SÍ se permite (mismo producto del proveedor
+        # publicado con otro enfoque): el nuevo comparte el stock del grupo.
         p = {"sku": sku, "nombre": data.nombre.strip(), "costo": _int(data.costo),
              "dropi_id": (str(data.dropi_id).strip() or None) if data.dropi_id else None,
              "proveedor_dropi": data.proveedor_dropi or "",
@@ -1339,12 +1527,24 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                 p.update({"stock_proveedor": max(0, int(data.stock_inicial)),
                           "stock_ts": _iso(), "stock_fuente": "manual",
                           "stock_por": user.get("username", "")})
+        grupo = hermanos(prods, p)
+        if grupo:
+            ref = max(grupo, key=lambda q: q.get("stock_ts") or "")
+            if ref.get("stock_proveedor") is not None or p.get("stock_proveedor") is None:
+                _copiar_stock(ref, [p])          # hereda el stock compartido
+            else:
+                _copiar_stock(p, grupo)          # stock inicial nuevo → todo el grupo
+            if p.get("colchon_pct") is None and ref.get("colchon_pct") is not None:
+                p["colchon_pct"] = ref["colchon_pct"]
         prods.append(p)
         _save_productos(prods)
         inv = ensure_inventory(p)
-        return {"ok": True, "sku": sku, "inventario": inv}
+        if grupo:
+            _propagar_cambios([p["sku"]] + [q["sku"] for q in grupo])
+        return {"ok": True, "sku": sku, "inventario": inv,
+                "comparte_con": [q["sku"] for q in grupo]}
 
-    @r.patch("/api/dropship/productos/{sku}")
+    @r.patch("/api/dropship/productos/{sku:path}")
     def ds_editar(sku: str, data: ProductoPatch, user: dict = Depends(admin)):
         prods = get_productos()
         p = _find(prods, sku)
@@ -1374,10 +1574,18 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                     "https://app.dropi.co/dashboard/product-details/%s/x" % p["dropi_id"]
                 if p.get("stock_error", "").startswith("Falta el link"):
                     p["stock_error"] = ""
+        key_antes = fuente_key(p)
         if d.get("quitar_colchon_propio"):
             p["colchon_pct"] = None
         elif "colchon_pct" in d and d["colchon_pct"] is not None:
             p["colchon_pct"] = max(0.0, min(90.0, float(d["colchon_pct"])))
+        grupo = hermanos(prods, p)
+        if grupo and fuente_key(p) != key_antes:
+            # el link cambió y ahora coincide con otro producto: toma su stock
+            ref = max(grupo, key=lambda q: q.get("stock_ts") or "")
+            _copiar_stock(ref, [p])
+        for q in grupo:                  # el colchón sale del mismo stock: igual en el grupo
+            q["colchon_pct"] = p.get("colchon_pct")
         if "reclamos_calidad" in d and d["reclamos_calidad"] is not None:
             p["reclamos_calidad"] = max(0, int(d["reclamos_calidad"]))
         if d.get("estado") in ("activo", "pausado"):
@@ -1407,11 +1615,22 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
             st = _get(K_SYNC, {}) or {}
             st.pop("ventas_hasta", None)
             _put(K_SYNC, st)
+        renombrado = None
+        if d.get("sku") and d["sku"].strip():
+            nuevo = limpiar_sku(d["sku"], derocha=es_derocha(p))
+            if nuevo != p["sku"].upper():
+                renombrado = renombrar_sku(p["sku"], nuevo)
+                p = _find(get_productos(), nuevo) or p
         inv = ensure_inventory(p) if p.get("estado") != "migrado" else None
-        _propagar_cambios([p["sku"]])
-        return {"ok": True, "inventario": inv, "ventas_actualizadas": ventas_act}
+        _propagar_cambios([p["sku"]] + [q["sku"] for q in grupo])
+        return {"ok": True, "inventario": inv, "ventas_actualizadas": ventas_act,
+                "sku": p["sku"], "renombrado": renombrado}
 
-    @r.post("/api/dropship/productos/{sku}/stock")
+    @r.post("/api/dropship/arreglar-skus")
+    def ds_arreglar_skus(user: dict = Depends(admin)):
+        return {"ok": True, "renombrados": arreglar_skus_invalidos()}
+
+    @r.post("/api/dropship/productos/{sku:path}/stock")
     def ds_stock_manual(sku: str, data: StockIn, user: dict = Depends(current_user)):
         prods = get_productos()
         p = _find(prods, sku)
@@ -1421,16 +1640,21 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         p["stock_ts"] = _iso()
         p["stock_fuente"] = "manual"
         p["stock_por"] = user.get("username", "")
+        p["stock_error"] = ""
+        grupo = hermanos(prods, p)
+        _copiar_stock(p, grupo)          # mismo stock para todos los que usan el link
         _save_productos(prods)
-        if es_derocha(p) and p.get("estado") != "migrado":
-            try:
-                ensure_inventory(p)   # primer stock de De Rocha: entra al motor
-            except Exception:
-                pass
-        _propagar_cambios([p["sku"]])
-        return {"ok": True, "publicable": publicable(p)}
+        for q in [p] + grupo:
+            if es_derocha(q) and q.get("estado") != "migrado":
+                try:
+                    ensure_inventory(q)   # primer stock de De Rocha: entra al motor
+                except Exception:
+                    pass
+        _propagar_cambios([p["sku"]] + [q["sku"] for q in grupo])
+        return {"ok": True, "publicable": publicable(p),
+                "comparte_con": [q["sku"] for q in grupo]}
 
-    @r.post("/api/dropship/productos/{sku}/migrar")
+    @r.post("/api/dropship/productos/{sku:path}/migrar")
     def ds_migrar(sku: str, user: dict = Depends(admin)):
         prods = get_productos()
         p = _find(prods, sku)
@@ -1442,7 +1666,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         _save_productos(prods)
         return {"ok": True}
 
-    @r.post("/api/dropship/productos/{sku}/reactivar")
+    @r.post("/api/dropship/productos/{sku:path}/reactivar")
     def ds_reactivar(sku: str, user: dict = Depends(admin)):
         prods = get_productos()
         p = _find(prods, sku)
@@ -1455,7 +1679,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         _propagar_cambios([p["sku"]])
         return {"ok": True}
 
-    @r.delete("/api/dropship/productos/{sku}")
+    @r.delete("/api/dropship/productos/{sku:path}")
     def ds_borrar(sku: str, user: dict = Depends(admin)):
         prods = get_productos()
         p = _find(prods, sku)

@@ -186,7 +186,7 @@ function dsDrawInventario() {
     const precioDropi = p.precio_dropi && p.precio_dropi !== p.costo ? `<div class="ds-meta amber" title="Precio actual del proveedor en Dropi">Dropi: ${cop(p.precio_dropi)}</div>` : "";
     return `<tr style="${p.estado === "migrado" ? "opacity:.6" : ""}">
       <td style="min-width:230px">
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="ds-sku">${esc(p.sku)}</span>${p.ganador ? `<span class="ds-pill g" title="Cumple los 3 criterios">★ Ganador</span>` : ""}</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="ds-sku">${esc(p.sku)}</span>${p.ganador ? `<span class="ds-pill g" title="Cumple los 3 criterios">★ Ganador</span>` : ""}${(p.comparte_con || []).length ? `<span class="ds-pill v" style="padding:1px 7px" title="Mismo link del proveedor: comparten stock y colchón. Ventas, utilidad y publicaciones van por separado.">🔗 Stock compartido con ${esc(p.comparte_con.join(", "))}</span>` : ""}</div>
         <div class="ds-name" style="margin-top:4px">${esc(p.nombre)}</div>
         <div class="ds-meta">${esDR
           ? `<span class="ds-pill v" style="padding:1px 7px">De Rocha</span> ${p.link_derocha ? `<a href="${esc(p.link_derocha)}" target="_blank" rel="noopener">Ver en De Rocha ↗</a>` : '<span class="amber">sin link</span>'}`
@@ -347,7 +347,7 @@ async function dsSync() {
 function dsStockModal(sku) {
   const p = (DS.productos || []).find(x => x.sku === sku); if (!p) return;
   openModal(`<h3>Stock del proveedor</h3>
-    <div class="sub"><span class="ds-sku">${esc(p.sku)}</span> ${esc(p.nombre)}<br>Escribe las unidades que tiene el proveedor ahora (${p.proveedor_tipo === "derocha" ? "lo que te confirme De Rocha" : "lo que ves en Dropi"}).${p.sin_control ? " Al guardar, el motor empieza a manejar el stock de sus publicaciones." : ""} La app aplica el colchón del ${dsN(p.colchon_efectivo)} % y publica el resto.</div>
+    <div class="sub"><span class="ds-sku">${esc(p.sku)}</span> ${esc(p.nombre)}<br>Escribe las unidades que tiene el proveedor ahora (${p.proveedor_tipo === "derocha" ? "lo que te confirme De Rocha" : "lo que ves en Dropi"}).${p.sin_control ? " Al guardar, el motor empieza a manejar el stock de sus publicaciones." : ""} La app aplica el colchón del ${dsN(p.colchon_efectivo)} % y publica el resto.${(p.comparte_con || []).length ? `<br><b>🔗 Este stock es compartido:</b> también se actualiza en ${esc(p.comparte_con.join(", "))}.` : ""}</div>
     <div class="ds-form"><div class="full"><label>Unidades en la bodega del proveedor</label>
       <input id="dsStockIn" class="field" type="number" min="0" value="${p.stock_proveedor == null ? "" : p.stock_proveedor}" oninput="dsStockPrev(${Number(p.colchon_efectivo) || 0})"></div>
       <div class="full" id="dsStockPrev"></div></div>
@@ -384,6 +384,34 @@ function dsSkuSugerido(nombre, pref) {
   const w = (nombre || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toUpperCase()
     .replace(/[^A-Z0-9 ]/g, " ").split(/\s+/).filter(x => x && !stop.has(x));
   return w.length ? "DS-" + (pref ? pref + "-" : "") + w.slice(0, 3).map((x, i) => i === 0 ? x.slice(0, 3) : x.slice(0, 7)).join("-") : "";
+}
+
+// SKU que no choque con uno existente: BASE, BASE-2, BASE-3… (excluye el propio al editar)
+function dsSkuUnico(base, self) {
+  if (!base) return "";
+  const usados = new Set((DS.productos || []).map(x => (x.sku || "").toUpperCase()).filter(x => x !== (self || "").toUpperCase()));
+  if (!usados.has(base.toUpperCase())) return base;
+  let n = 2; while (usados.has((base + "-" + n).toUpperCase())) n++;
+  return base + "-" + n;
+}
+// Limpia lo que se escriba en el SKU: solo letras, números y guiones. Nunca un link.
+function dsSkuLimpio(v, esDR) {
+  let t = (v || "").trim().toUpperCase();
+  if (/HTTPS?:|WWW\.|\//.test(t)) return null;
+  t = t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\s_.]+/g, "-").replace(/[^A-Z0-9-]/g, "").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
+  if (!t) return "";
+  if (!/^DS-/.test(t)) t = "DS-" + t;
+  if (esDR && !/^DS-DR-/.test(t)) t = "DS-DR-" + t.slice(3);
+  if (!esDR && /^DS-DR-/.test(t)) t = "DS-" + t.slice(6);
+  return t;
+}
+// Aviso (no bloquea) cuando el link ya lo usa otro producto
+function dsAvisoLink(r, prov) {
+  const self = (document.getElementById("dsPDropi").dataset.self || "").toUpperCase();
+  const otros = (r.usan_link || (r.ya_existe ? [{ sku: r.ya_existe, nombre: "" }] : [])).filter(x => (x.sku || "").toUpperCase() !== self);
+  if (!otros.length) return "";
+  const lista = otros.map(x => `<span class="ds-sku">${esc(x.sku)}</span>${x.nombre ? " " + esc(x.nombre) : ""}`).join(", ");
+  return `<div class="ds-alert" style="margin-top:8px"><span class="ic">🔗</span><div>Este link de ${prov} ya está en ${lista}. <b>¿Crear otro con distinto enfoque?</b> Puedes seguir: tendrá su propio SKU, nombre, publicaciones y ventas, y <b>compartirá el stock del proveedor</b> (y su colchón) con ${otros.length > 1 ? "esos productos" : "ese producto"}.</div></div>`;
 }
 
 let DS_LINK_T = null;
@@ -424,19 +452,16 @@ async function dsLeerDerocha(el) {
   try {
     const r = await api("/dropship/leer-derocha", { method: "POST", body: JSON.stringify({ link: v }) });
     el.value = r.link;
-    if (r.ya_existe && r.ya_existe !== (g("dsPDropi").dataset.self || "")) {
-      box.innerHTML = `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>Este producto de De Rocha ya está creado como <span class="ds-sku">${esc(r.ya_existe)}</span>.</div></div>`;
-      return;
-    }
+    const aviso = dsAvisoLink(r, "De Rocha");
     const sk = g("dsPSku");
     if (!r.leido) {
-      box.innerHTML = `<div class="ds-alert" style="margin-top:8px"><span class="ic">ℹ️</span><div>Link de De Rocha reconocido (código <b>${esc(r.ref)}</b>), pero no se pudo leer la página (${esc(r.error || "")}). Escribe el nombre y el costo a mano: el SKU se arma con el nombre.</div></div>`;
+      box.innerHTML = aviso + `<div class="ds-alert" style="margin-top:8px"><span class="ic">ℹ️</span><div>Link de De Rocha reconocido (código <b>${esc(r.ref)}</b>), pero no se pudo leer la página (${esc(r.error || "")}). Escribe el nombre y el costo a mano: el SKU se arma con el nombre.</div></div>`;
       return;
     }
     if (r.nombre && !g("dsPNom").value.trim()) g("dsPNom").value = r.nombre;
     if (r.precio && !g("dsPCosto").value) g("dsPCosto").value = r.precio;
-    if (sk && !sk.value.trim()) sk.value = dsSkuSugerido(r.nombre, "DR");
-    box.innerHTML = `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span>
+    if (sk && (!sk.value.trim() || sk.dataset.auto === "1")) { sk.value = r.sku_sugerido || dsSkuUnico(dsSkuSugerido(r.nombre, "DR")); sk.dataset.auto = "1"; }
+    box.innerHTML = aviso + `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span>
       ${r.foto ? `<img src="${esc(r.foto)}" style="width:42px;height:42px;object-fit:cover;border-radius:8px;flex:none">` : ""}<div>
       <b>${esc(r.nombre)}</b><br>
       <span class="ds-meta">De Rocha · código ${esc(r.ref)} · Precio: <b>${r.precio ? cop(r.precio) : "—"}</b> · Stock: <b>no lo muestra</b> (opcional)</span></div></div>`;
@@ -448,7 +473,7 @@ function dsNomInput() {
   const g = id => document.getElementById(id), sk = g("dsPSku");
   if (!sk || !g("dsPTipo") || g("dsPTipo").value !== "derocha") return;   // Dropi: sin cambios
   if (!sk.value.trim() || sk.dataset.auto === "1") {
-    sk.value = dsSkuSugerido(g("dsPNom").value, "DR");
+    sk.value = dsSkuUnico(dsSkuSugerido(g("dsPNom").value, "DR"));
     sk.dataset.auto = "1";
   }
 }
@@ -461,19 +486,16 @@ async function dsLeerDropi(el) {
   try {
     const r = await api("/dropship/leer-dropi", { method: "POST", body: JSON.stringify({ link: v }) });
     g("dsPDropi").value = r.dropi_id;
-    if (r.ya_existe && r.ya_existe !== (g("dsPDropi").dataset.self || "")) {
-      box.innerHTML = `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>Este producto de Dropi ya está creado como <span class="ds-sku">${esc(r.ya_existe)}</span>.</div></div>`;
-      return;
-    }
+    const aviso = dsAvisoLink(r, "Dropi");
     if (!r.leido) {
-      box.innerHTML = `<div class="ds-alert" style="margin-top:8px"><span class="ic">ℹ️</span><div>ID <b>${esc(r.dropi_id)}</b> detectado, pero no se pudo leer de Dropi (${esc(r.error || "")}). Completa los datos a mano.</div></div>`;
+      box.innerHTML = aviso + `<div class="ds-alert" style="margin-top:8px"><span class="ic">ℹ️</span><div>ID <b>${esc(r.dropi_id)}</b> detectado, pero no se pudo leer de Dropi (${esc(r.error || "")}). Completa los datos a mano.</div></div>`;
       return;
     }
     if (r.nombre && !g("dsPNom").value.trim()) g("dsPNom").value = r.nombre;
     if (r.proveedor) g("dsPProv").value = r.proveedor;
     if (r.precio && !g("dsPCosto").value) g("dsPCosto").value = r.precio;
-    const sk = g("dsPSku"); if (sk && !sk.value.trim()) sk.value = dsSkuSugerido(r.nombre);
-    box.innerHTML = `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span><div>
+    const sk = g("dsPSku"); if (sk && (!sk.value.trim() || sk.dataset.auto === "1")) { sk.value = r.sku_sugerido || dsSkuUnico(dsSkuSugerido(r.nombre)); sk.dataset.auto = "1"; }
+    box.innerHTML = aviso + `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span><div>
       <b>${esc(r.nombre || "Producto " + r.dropi_id)}</b><br>
       <span class="ds-meta">ID ${esc(r.dropi_id)} · Proveedor: <b>${esc(r.proveedor || "—")}</b> · Stock: <b style="color:var(--green)">${dsN(r.stock)}</b> u. · Precio Dropi: <b>${r.precio ? cop(r.precio) : "—"}</b>${r.sugerido ? " · Sugerido " + cop(r.sugerido) : ""}</span></div></div>`;
   } catch (e) { box.innerHTML = `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>${esc(e.message)}</div></div>`; }
@@ -496,7 +518,7 @@ async function dsLeerML(el) {
       <div class="ds-meta" style="line-height:1.35"><b style="color:var(--text,#F2ECE0)">${esc(r.titulo || r.item_id)}</b><br>
       ${r.acct ? (r.acct === "kat" ? "ML KAT" : "ML BOUN") : "Cuenta desconocida"} · ${r.precio ? cop(r.precio) : ""} · ${esc(r.estado || "")}${sku}${warn}${dup}</div></div>`;
     const nom = document.getElementById("dsPNom"); if (nom && !nom.value.trim() && r.titulo) nom.value = r.titulo;
-    const sk = document.getElementById("dsPSku"); if (sk && r.seller_sku && /^DS-/i.test(r.seller_sku)) sk.value = r.seller_sku.toUpperCase();
+    const sk = document.getElementById("dsPSku"); if (sk && r.seller_sku && /^DS-/i.test(r.seller_sku) && (!sk.value.trim() || sk.dataset.auto === "1")) { const ss = dsSkuLimpio(r.seller_sku); if (ss) { sk.value = dsSkuUnico(ss); sk.dataset.auto = "1"; } }
   } catch (e) { info.innerHTML = `<div class="ds-meta" style="margin:2px 0 6px;color:#F0567A">${esc(e.message)}</div>`; }
 }
 
@@ -515,8 +537,8 @@ function dsProductoModal(sku) {
         <div id="dsPDropiInfo"></div></div>
       <div class="full"><label>② Publicaciones donde se vende <span class="ds-meta" style="font-weight:400">(pega el link; la cuenta se detecta sola)</span></label><div id="dsPItems">${dsItemsRows(p ? p.ml_items : [])}</div>
         <button class="ds-btn sm ghost" style="margin-top:2px" onclick="document.getElementById('dsPItems').insertAdjacentHTML('beforeend',dsItemsRows([]))">＋ Otra publicación</button></div>
-      ${isNew ? `<div><label>SKU</label><input id="dsPSku" class="field" placeholder="Se sugiere solo" style="text-transform:uppercase" oninput="this.dataset.auto=''"><div class="hint">Empieza por DS- (De Rocha: DS-DR-). Ponlo igual en la publicación de ML.</div></div>` : ""}
-      <div class="${isNew ? "" : "full"}"><label>Nombre</label><input id="dsPNom" class="field" value="${esc(p ? p.nombre : "")}" ${isNew ? 'oninput="dsNomInput()"' : ""}></div>
+      <div><label>SKU</label><input id="dsPSku" class="field" placeholder="Se sugiere solo" style="text-transform:uppercase" value="${esc(p ? p.sku : "")}" oninput="this.dataset.auto=''"><div class="hint">${isNew ? "Se arma con el nombre. Empieza por DS- (De Rocha: DS-DR-); puedes escribir el tuyo. Ponlo igual en la publicación de ML." : "Puedes cambiarlo: se actualiza en sus ventas y en el inventario. Recuerda cambiarlo también en la publicación de ML."}</div></div>
+      <div><label>Nombre</label><input id="dsPNom" class="field" value="${esc(p ? p.nombre : "")}" ${isNew ? 'oninput="dsNomInput()"' : ""}></div>
       <div><label>Costo por unidad <span class="ds-meta" style="font-weight:400">(lo que te cobra el proveedor)</span></label><input id="dsPCosto" class="field" type="number" min="0" value="${p ? p.costo : ""}"><div class="hint" id="dsPCostoHint">${dsTipo === "derocha" ? "Se llena con el precio de De Rocha; cámbialo si te cobran otro." : "Se llena con el precio de Dropi; cámbialo si el proveedor te cobra otro."}</div></div>
       ${isNew ? `<div id="dsPStockBox" style="display:none"><label>Stock inicial <span class="ds-meta" style="font-weight:400">(opcional)</span></label><input id="dsPStock" class="field" type="number" min="0" placeholder="Vacío = sin stock"><div class="hint">De Rocha no muestra inventario. Vacío: se registra igual y el motor <b>no toca</b> el stock de sus publicaciones en ML (lo manejas allá). Con un número, el motor lo maneja como en Dropi.</div></div>` : ""}
       <div><label id="dsPProvLbl">${dsTipo === "derocha" ? "Proveedor" : "Proveedor / bodega en Dropi"}</label><input id="dsPProv" class="field" placeholder="Se llena con la bodega de Dropi (puedes corregirlo)" value="${esc(p ? p.proveedor_dropi || "" : "")}"></div>
@@ -565,15 +587,27 @@ async function dsProductoSave(sku) {
   const col = g("dsPCol").value.trim();
   if (!body.nombre) return alert("El nombre es obligatorio.");
   try {
+    const skuRaw = g("dsPSku").value.trim();
+    // al editar, si no se tocó el SKU no se valida (los viejos con "/" se arreglan solos)
+    const skuIn = (sku && skuRaw.toUpperCase() === sku.toUpperCase()) ? sku.toUpperCase() : dsSkuLimpio(skuRaw, esDR);
+    if (skuIn === null) return alert("El SKU no puede ser un link. Usa algo como " + (dsSkuSugerido(body.nombre, esDR ? "DR" : "") || "DS-NOMBRE-PRODUCTO") + ".");
     if (!sku) {
-      body.sku = g("dsPSku").value.trim() || (esDR ? dsSkuSugerido(body.nombre, "DR") : "");
+      body.sku = skuIn || dsSkuUnico(dsSkuSugerido(body.nombre, esDR ? "DR" : ""));
       if (!body.sku) return alert("El SKU es obligatorio.");
+      if ((DS.productos || []).some(x => (x.sku || "").toUpperCase() === body.sku.toUpperCase()))
+        return alert("El SKU " + body.sku + " ya existe. Prueba con " + dsSkuUnico(body.sku) + ".");
       if (col !== "") body.colchon_pct = parseFloat(col);
       await api("/dropship/productos", { method: "POST", body: JSON.stringify(body) });
     } else {
       if (col === "") body.quitar_colchon_propio = true; else body.colchon_pct = parseFloat(col);
       if (g("dsPRec")) body.reclamos_calidad = parseInt(g("dsPRec").value || "0", 10);
       if (g("dsPEst") && !g("dsPEst").disabled) body.estado = g("dsPEst").value;
+      if (skuIn && skuIn !== sku.toUpperCase()) {
+        if ((DS.productos || []).some(x => x.sku !== sku && (x.sku || "").toUpperCase() === skuIn))
+          return alert("El SKU " + skuIn + " ya existe. Prueba con " + dsSkuUnico(skuIn, sku) + ".");
+        if (!confirm("¿Cambiar el SKU de " + sku + " a " + skuIn + "?\n\nSe actualiza en sus ventas y en el inventario. Cámbialo también en la publicación de ML.")) return;
+        body.sku = skuIn;
+      }
       await api("/dropship/productos/" + encodeURIComponent(sku), { method: "PATCH", body: JSON.stringify(body) });
     }
     closeModal(); renderDropship(true);
