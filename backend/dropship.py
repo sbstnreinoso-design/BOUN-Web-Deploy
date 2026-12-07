@@ -62,6 +62,10 @@ DEF_CFG = {
     "ganador_margen_pct": 20,   # margen neto mínimo (%) para ser ganador
     "dropi_base": "https://api.dropi.co",
     "sync_min": 15,             # cada cuánto se relee Dropi (min) si hay token
+    # Hasta esta fecha/hora la cuenta con el proveedor quedó conciliada (pago del
+    # tiquete 2628-14-000388 + ajuste). Los tiquetes posteriores se cruzan con
+    # las ventas; los anteriores quedan como histórico.
+    "corte_conciliado": "2026-12-01 13:42",
 }
 
 # Tarifas Derocha Express (Flex). Las zonas específicas se evalúan ANTES que
@@ -1368,6 +1372,7 @@ class CfgIn(BaseModel):
     ganador_margen_pct: Optional[float] = None
     dropi_base: Optional[str] = None
     sync_min: Optional[int] = None
+    corte_conciliado: Optional[str] = None
     tarifas: Optional[List[TarifaIn]] = None
     dropi_token: Optional[str] = None
     borrar_token: Optional[bool] = None
@@ -1395,9 +1400,11 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
     _HOOKS["propagate"] = propagate
     r = APIRouter()
 
+    import dropship_tiq as tiq
+
     @r.get("/api/dropship")
     def ds_get(user: dict = Depends(current_user)):
-        return resumen()
+        return tiq.aplicar_a_resumen(resumen())
 
     @r.get("/api/dropship/count")
     def ds_count(user: dict = Depends(current_user)):
@@ -1728,6 +1735,16 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         with _LOCK:
             pagos = [p for p in (_get(K_PAGOS, []) or []) if p.get("id") != pid]
             _put(K_PAGOS, pagos)
+            # Si el pago era de un tiquete, el tiquete vuelve a "aprobado".
+            tiqs = _get(tiq.K_TIQ, []) or []
+            cambio = False
+            for t in tiqs:
+                if t.get("pago_id") == pid:
+                    t["pago_id"] = ""
+                    t["estado"] = "pendiente" if t.get("historico") else "aprobado"
+                    cambio = True
+            if cambio:
+                _put(tiq.K_TIQ, tiqs)
         return {"ok": True}
 
     @r.post("/api/dropship/config")
@@ -1735,7 +1752,8 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         d = data.dict(exclude_unset=True)
         cfg = _get(K_CFG, {}) or {}
         for k in ("proveedor", "colchon_pct", "colchon_min", "desde",
-                  "ganador_ventas30", "ganador_margen_pct", "dropi_base", "sync_min"):
+                  "ganador_ventas30", "ganador_margen_pct", "dropi_base", "sync_min",
+                  "corte_conciliado"):
             if k in d and d[k] is not None:
                 cfg[k] = d[k]
         if "colchon_pct" in cfg:
@@ -1772,6 +1790,8 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         res["sku"] = p["sku"]
         res["token_info"] = token_info(token)
         return res
+
+    tiq.register(r, current_user, admin)
 
     threading.Thread(target=_loop, daemon=True).start()
     return r

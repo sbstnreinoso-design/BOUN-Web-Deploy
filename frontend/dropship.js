@@ -139,6 +139,7 @@ function drawDropship() {
     <div class="ds-tabs">
       ${[["inventario", "Inventario", (r.productos || []).length],
          ["ventas", "Ventas y liquidación", nVent],
+         ["tiquetes", "Tiquetes y facturas", (r.tiquetes || []).length + ((r.kpis || {}).tiq_por_aprobar ? " · " + r.kpis.tiq_por_aprobar + " ⚑" : "")],
          ["ganadores", "Ganadores", ganadores.length],
          ["tarifas", "Tarifas Flex", (r.tarifas || []).length]]
       .map(([id, t, c]) => `<button class="ds-tab ${DS_TAB === id ? "on" : ""}" onclick="dsTab('${id}')">${t}<span class="c">${c}</span></button>`).join("")}
@@ -146,6 +147,7 @@ function drawDropship() {
 
   let body = "";
   if (DS_TAB === "ventas") body = dsDrawVentas();
+  else if (DS_TAB === "tiquetes") body = dsDrawTiquetes();
   else if (DS_TAB === "ganadores") body = dsDrawGanadores();
   else if (DS_TAB === "tarifas") body = dsDrawTarifas();
   else body = dsDrawInventario();
@@ -238,11 +240,11 @@ function dsDrawVentas() {
     const envio = x.envio === "flex" ? `<span class="ds-pill b">Flex</span>` : x.envio === "full" ? `<span class="ds-pill v">Full</span>` : `<span class="ds-pill m">Agencia</span>`;
     return `<tr style="${tach ? "opacity:.5" : ""}">
       <td style="white-space:nowrap"><div style="font-weight:700">${dsDay(x.fecha)}</div><div class="ds-meta">${dsAcct(x.acct)} <a href="https://www.mercadolibre.com.co/ventas/${esc(x.order_id)}/detalle" target="_blank" rel="noopener">#${esc(String(x.order_id).slice(-6))} ↗</a></div></td>
-      <td style="min-width:190px"><span class="ds-sku">${esc(x.sku)}</span><div class="ds-meta" style="margin-top:3px">${esc(x.titulo)}</div>${x.nota ? `<div class="ds-meta amber">📝 ${esc(x.nota)}</div>` : ""}</td>
+      <td style="min-width:190px"><span class="ds-sku">${esc(x.sku)}</span><div class="ds-meta" style="margin-top:3px">${esc(x.titulo)}</div>${x.nota ? `<div class="ds-meta amber">📝 ${esc(x.nota)}</div>` : ""}${x.tiquete ? `<div class="ds-meta"><span class="ds-pill g" style="padding:0 6px">🎫 ${esc(x.tiquete)}</span></div>` : ""}</td>
       <td class="c ds-num">${x.qty}</td>
       <td>${envio}<div class="ds-meta">${esc(x.envio === "flex" ? (x.zona || "") + (x.localidad && x.localidad !== x.zona ? " · " + x.localidad : "") : (x.zona || ""))}</div></td>
       <td><span class="ds-pill ${ec}">${esc(el)}</span></td>
-      <td class="r"><div class="ds-num">${tach ? `<s>${cop(x.costo_producto + (x.envio_proveedor || 0))}</s>` : cop(x.debe)}</div><div class="ds-meta">${x.qty} × ${cop(x.costo_u)}${x.envio === "flex" ? " + envío " + (x.sin_tarifa ? '<span class="ds-pill r" style="padding:0 6px">sin tarifa</span>' : cop(x.envio_proveedor) + (x.tarifa_no_cobra ? " (pack)" : "") + (x.envio_override != null ? " ✎" : "")) : ""}</div></td>
+      <td class="r"><div class="ds-num">${tach ? `<s>${cop(x.costo_producto + (x.envio_proveedor || 0))}</s>` : cop(x.debe)}</div><div class="ds-meta">${x.tiquete ? "según tiquete" + (x.debe_app != null && x.debe_app !== x.debe ? ` · app ${cop(x.debe_app)}` : "") : `${x.qty} × ${cop(x.costo_u)}`}${!x.tiquete && x.envio === "flex" ? " + envío " + (x.sin_tarifa ? '<span class="ds-pill r" style="padding:0 6px">sin tarifa</span>' : cop(x.envio_proveedor) + (x.tarifa_no_cobra ? " (pack)" : "") + (x.envio_override != null ? " ✎" : "")) : ""}</div></td>
       <td class="r">${cop(x.neto_ml)}<div class="ds-meta">bruto ${cop(x.bruto)}</div></td>
       <td class="r ds-num" style="color:${x.utilidad >= 0 ? "var(--green)" : "#F0567A"}">${tach ? "—" : cop(x.utilidad)}</td>
       ${isAdmin() ? `<td class="r"><button class="ds-link" onclick="dsVentaModal('${encodeURIComponent(x.key)}')" title="Ajustar">⋯</button></td>` : ""}
@@ -272,6 +274,7 @@ function dsDrawVentas() {
         <div class="ln"><span>Productos (${all.filter(x => x.cuenta).reduce((a, x) => a + x.qty, 0)} u.)</span><b>${cop(prodTot)}</b></div>
         <div class="ln"><span>Envíos Flex (${flexN})</span><b>${cop(envTot)}</b></div>
         <div class="ln"><span>Envíos por agencia</span><b class="muted">$0</b></div>
+        ${Math.abs((k.total_debe || 0) - prodTot - envTot) > 1 ? `<div class="ln"><span>Ajuste por tiquetes aprobados</span><b>${cop((k.total_debe || 0) - prodTot - envTot)}</b></div>` : ""}
         <div class="ln"><span>Pagos realizados</span><b class="green">${k.pagado ? "−" + cop(k.pagado) : "$0"}</b></div>
         <div class="ln tot"><span>Saldo a pagar</span><span>${cop(k.saldo)}</span></div>
       </div>
@@ -762,4 +765,334 @@ async function dsProbarDropi() {
       ? `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span><div>Conectado. <span class="ds-sku">${esc(r.sku)}</span> tiene <b>${dsN(r.stock)}</b> u. en Dropi${r.precio ? " · precio " + cop(r.precio) : ""}.</div></div>`
       : `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>${esc(r.error || "No se pudo conectar")}${r.token_info ? `<div class="ds-meta" style="margin-top:4px">Token guardado: ${esc(String(r.token_info.largo))} caracteres · ${r.token_info.aud ? "tipo " + esc(r.token_info.aud) : esc(r.token_info.jwt || "")}</div>` : ""}${(r.intentos||[]).length ? `<details style="margin-top:6px"><summary style="cursor:pointer;opacity:.8">Ver intentos (${r.intentos.length})</summary><pre style="white-space:pre-wrap;font-size:11px;opacity:.85;margin:6px 0 0">${esc(r.intentos.join("\n"))}</pre></details>` : ""}</div></div>`;
   } catch (e) { box.innerHTML = `<div class="ds-alert red"><span class="ic">⚠️</span><div>${esc(e.message)}</div></div>`; }
+}
+
+// ── Tiquetes y facturas electrónicas (De Rocha) ─────────────────────────────
+// Derocha hace un tiquete POS con lo despachado → se sube aquí, se cruza con
+// las ventas de ML (cantidades y costos), se aprueba y se registra el pago →
+// luego llega la factura electrónica de uno o varios tiquetes y se adjunta.
+const DS_TQ_EST = { pendiente: ["Por aprobar", "a"], aprobado: ["Aprobado · por pagar", "b"], pagado: ["Pagado", "g"] };
+const DS_TQ_CR = {
+  ok: ["Cuadra", "g"], precio: ["Precio distinto", "a"], faltan_ventas: ["Cobra más de lo vendido", "r"],
+  sobran_ventas: ["Vendido sin cobrar", "a"], sin_sku: ["Sin producto", "r"], historico: ["Histórico", "m"],
+};
+let DS_TQ_OPEN = {};
+const dsDian = c => c ? `https://catalogo-vpfe.dian.gov.co/document/searchqr?documentkey=${encodeURIComponent(c)}` : "";
+
+function dsDrawTiquetes() {
+  const tq = (DS.tiquetes || []).slice().sort((a, b) => (b.fecha || "").localeCompare(a.fecha || ""));
+  const fx = DS.facturas || [];
+  const sin = DS.ventas_sin_tiquete || [];
+  const k = DS.kpis || {};
+  const adm = isAdmin();
+  const mini = (t, v, s, c) => `<div class="ds-kpi"><div class="k">${t}</div><div class="v" style="font-size:20px${c ? ";color:" + c : ""}">${v}</div><div class="s">${s}</div></div>`;
+  const kp = `<div class="ds-kpis" style="grid-template-columns:repeat(4,1fr)">
+    ${mini("Tiquetes por aprobar", dsN(k.tiq_por_aprobar), "revisa el cruce con las ventas", k.tiq_por_aprobar ? "var(--amber)" : "")}
+    ${mini("Aprobados por pagar", cop(k.tiq_por_pagar), "listos para transferir", k.tiq_por_pagar ? "var(--blue)" : "")}
+    ${mini("Pagados sin factura", cop(k.tiq_sin_factura), `${dsN(k.tiq_sin_factura_n)} tiquete(s) esperando factura electrónica`, k.tiq_sin_factura_n ? "var(--amber)" : "")}
+    ${mini("Ventas sin tiquete", dsN(k.ventas_sin_tiquete), `${cop(k.ventas_sin_tiquete_valor)} estimado · desde el corte ${dsDay(DS.corte_conciliado)}`, "")}
+  </div>`;
+  const flow = `<div class="ds-flow" style="grid-template-columns:repeat(5,1fr)">
+    <div class="ds-step"><div class="n">01</div><div class="t">Tiquete de De Rocha</div><div class="d">Sube el PDF del POS con lo despachado.</div></div>
+    <div class="ds-step"><div class="n">02</div><div class="t">Cruce con ventas</div><div class="d">Cada producto contra las ventas de ML: cantidad y costo.</div></div>
+    <div class="ds-step"><div class="n">03</div><div class="t">Aprobar pago</div><div class="d">Queda congelado el cruce; el saldo pasa a ser el del tiquete.</div></div>
+    <div class="ds-step"><div class="n">04</div><div class="t">Registrar pago</div><div class="d">Entra a la liquidación como pago al proveedor.</div></div>
+    <div class="ds-step"><div class="n">05</div><div class="t">Factura electrónica</div><div class="d">Se adjunta a uno o varios tiquetes y se verifica.</div></div>
+  </div>`;
+  const acts = adm ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 4px">
+      <label class="ds-btn pri" style="cursor:pointer">＋ Subir tiquete (PDF)<input type="file" accept="application/pdf,.pdf" multiple style="display:none" onchange="dsTqSubir(this)"></label>
+      <label class="ds-btn" style="cursor:pointer">＋ Factura electrónica (PDF / XML)<input type="file" accept="application/pdf,.pdf,.xml,text/xml" multiple style="display:none" onchange="dsFxSubir(this)"></label>
+      <span id="dsTqMsg" class="ds-meta" style="align-self:center"></span>
+    </div>` : "";
+  const cards = tq.length ? tq.map(dsTqCard).join("") : `<div class="ds-card"><div class="ds-empty">Aún no hay tiquetes. Sube el PDF del tiquete que envía De Rocha.</div></div>`;
+  const sinHtml = `<div class="ds-card">
+    <div class="ds-card-h"><div><div class="t">Ventas sin tiquete</div><div class="d">Ventas después del corte conciliado que ningún tiquete cubre todavía. Las marcadas ⚠️ son anteriores al último tiquete: De Rocha no las cobró (¿pendientes o no despachadas?).</div></div></div>
+    ${sin.length ? `<div class="ds-scroll"><table class="ds-table stack" style="min-width:640px"><thead><tr><th>Fecha</th><th>Producto</th><th class="c">Und</th><th>Estado</th><th class="r">Estimado app</th></tr></thead><tbody>
+      ${sin.map(x => { const [el, ec] = DS_EST[x.estado] || [x.estado || "—", "m"]; return `<tr>
+        <td style="white-space:nowrap">${x.antes_ultimo ? "⚠️ " : ""}<b>${dsDay(x.fecha)}</b><div class="ds-meta">${dsAcct(x.acct)} <a href="https://www.mercadolibre.com.co/ventas/${esc(x.order_id)}/detalle" target="_blank" rel="noopener">#${esc(String(x.order_id).slice(-6))} ↗</a></div></td>
+        <td><span class="ds-sku">${esc(x.sku)}</span><div class="ds-meta">${esc(x.titulo || "")}</div></td>
+        <td class="c ds-num">${x.qty}</td><td><span class="ds-pill ${ec}">${esc(el)}</span></td><td class="r ds-num">${cop(x.debe)}</td></tr>`; }).join("")}
+      </tbody></table></div>` : `<div class="ds-empty">Todas las ventas posteriores al corte están en algún tiquete.</div>`}
+  </div>`;
+  const fxHtml = `<div class="ds-card">
+    <div class="ds-card-h"><div><div class="t">Facturas electrónicas</div><div class="d">Cada factura debe cubrir exactamente sus tiquetes (valor y unidades). Verifícala en la DIAN con el CUFE.</div></div></div>
+    ${fx.length ? fx.map(dsFxRow).join("") : `<div class="ds-empty">Aún no hay facturas electrónicas adjuntas.</div>`}
+  </div>`;
+  return kp + flow + acts + cards + sinHtml + fxHtml;
+}
+
+function dsTqCard(t) {
+  const adm = isAdmin();
+  const [el, ec] = t.historico ? ["Histórico · conciliado por corte", "m"] : (DS_TQ_EST[t.estado] || [t.estado, "m"]);
+  const open = DS_TQ_OPEN[t.id] ?? (t.estado === "pendiente");
+  const editable = adm && t.estado === "pendiente" && !t.historico;
+  const prods = (DS.productos || []).filter(p => p.estado !== "migrado").sort((a, b) => a.sku.localeCompare(b.sku));
+  const opts = sel => `<option value="">— elegir producto —</option>` + prods.map(p => `<option value="${esc(p.sku)}" ${p.sku === sel ? "selected" : ""}>${esc(p.sku)} · ${esc((p.nombre || "").slice(0, 40))}</option>`).join("");
+  const rows = (t.lineas || []).map((l, i) => {
+    const [cl, cc] = DS_TQ_CR[l.estado_cruce] || [l.estado_cruce, "m"];
+    const sku = l.sku || l.sku_efectivo || "";
+    const skuCell = editable
+      ? `<select class="field" style="height:30px;font-size:11.5px;max-width:250px" onchange="dsTqSku('${t.id}',${i},this.value)">${opts(sku)}</select>${!l.sku && l.sku_sugerido ? `<div class="ds-meta">sugerido automáticamente</div>` : ""}`
+      : (sku ? `<span class="ds-sku">${esc(sku)}</span>` : `<span class="muted">—</span>`);
+    const vlist = (l.ventas_det || []).map(v => `${dsAcct(v.acct)} <a href="https://www.mercadolibre.com.co/ventas/${esc(v.order_id)}/detalle" target="_blank" rel="noopener">#${esc(String(v.order_id).slice(-6))}</a> ${dsDay(v.fecha)} · ${v.qty} u. · ${esc(v.estado || "")}`).join("<br>");
+    return `<tr>
+      <td style="min-width:180px"><b style="font-size:12px">${esc(l.nombre)}</b>${l.producto && sku ? `<div class="ds-meta">${esc(l.producto.slice(0, 60))}</div>` : ""}</td>
+      <td>${skuCell}</td>
+      <td class="c ds-num">${l.qty}</td>
+      <td class="c ds-num" style="color:${l.qty_ventas === l.qty ? "var(--green)" : "var(--amber)"}">${t.historico ? "—" : l.qty_ventas}</td>
+      <td class="r"><div class="ds-num">${cop(l.total)}</div><div class="ds-meta">${cop(l.unit)} c/u${l.costo_app != null && Math.abs(l.costo_app - l.unit) > 1 ? ` · app ${cop(l.costo_app)}` : ""}</div></td>
+      <td class="r"><div class="ds-num">${t.historico ? "—" : cop(l.debe_app)}</div>${!t.historico && l.dif_valor ? `<div class="ds-meta" style="color:${l.dif_valor > 0 ? "#F0567A" : "var(--green)"}">${l.dif_valor > 0 ? "+" : ""}${cop(l.dif_valor)}</div>` : ""}</td>
+      <td><span class="ds-pill ${cc}">${esc(cl)}</span>${vlist ? `<div class="ds-meta" style="margin-top:4px;line-height:1.5">${vlist}</div>` : ""}</td>
+    </tr>`;
+  }).join("");
+  const facts = (t.facturas || []).map(f => `<span class="ds-pill g">🧾 ${esc(f.numero)}</span>`).join(" ");
+  const btns = [];
+  if (t.doc_id) btns.push(`<button class="ds-btn sm" onclick="dsDocVer('${t.doc_id}')">Ver PDF</button>`);
+  if (adm && !t.historico) {
+    if (t.estado === "pendiente") btns.push(`<button class="ds-btn sm pri" onclick="dsTqAprobar('${t.id}')">✓ Aprobar pago</button>`);
+    if (t.estado === "aprobado") btns.push(`<button class="ds-btn sm pri" onclick="dsTqPagoModal('${t.id}')">＄ Registrar pago</button>`, `<button class="ds-btn sm ghost" onclick="dsTqReabrir('${t.id}')">Reabrir</button>`);
+  }
+  if (adm && (t.estado !== "pagado" || t.historico)) btns.push(`<button class="ds-link" onclick="dsTqBorrar('${t.id}')" title="Eliminar tiquete">✕</button>`);
+  const dif = t.historico ? "" : `<span class="ds-meta">App estimaba ${cop(t.debe_app)} · ${t.dif_valor ? `<b style="color:${t.dif_valor > 0 ? "#F0567A" : "var(--green)"}">${t.dif_valor > 0 ? "+" : ""}${cop(t.dif_valor)}</b>` : "<b class='green'>sin diferencia</b>"}</span>`;
+  return `<div class="ds-card">
+    <div class="ds-card-h" style="cursor:pointer" onclick="DS_TQ_OPEN['${t.id}']=!${open};drawDropship()">
+      <div style="min-width:0">
+        <div class="t">Tiquete ${esc(t.numero || "")} <span class="ds-pill ${ec}" style="margin-left:6px">${esc(el)}</span> ${facts || (t.estado === "pagado" ? `<span class="ds-pill a">sin factura</span>` : "")}</div>
+        <div class="d">${dsDay(t.fecha)} · ${t.qty_total} u. ${t.historico ? "" : `· ${t.qty_ventas} cruzadas con ventas`} · ${t.n_alertas ? `<span class="amber">${t.n_alertas} producto(s) con diferencia</span>` : (t.historico ? "" : "<span class='green'>todo cuadra</span>")}${t.aprobado_por ? ` · aprobado por ${esc(t.aprobado_por)}` : ""}</div>
+      </div>
+      <div style="text-align:right"><div style="font-size:18px;font-weight:800">${cop(t.total)}</div>${dif}</div>
+    </div>
+    ${open ? `<div class="ds-scroll"><table class="ds-table stack" style="min-width:900px">
+      <thead><tr><th>Producto en el tiquete</th><th>SKU BOUN</th><th class="c">Cobra</th><th class="c">Vendidas</th><th class="r">Tiquete</th><th class="r">App estimaba</th><th>Cruce / ventas</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+      ${t.sin_venta_valor ? `<div class="ds-alert" style="margin-top:10px"><span class="ic">⚠️</span><div>Este tiquete cobra <b>${cop(t.sin_venta_valor)}</b> que no corresponde a ventas registradas (se suma al saldo igual, por estar aprobado).</div></div>` : ""}
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap">${btns.join("")}</div>` : ""}
+  </div>`;
+}
+
+function dsFxRow(f) {
+  const adm = isAdmin();
+  const ok = f.estado_cruce === "ok";
+  const tqs = (f.tiquetes_det || []).map(t => `${esc(t.numero)} (${cop(t.total)})`).join(" + ") || "<span class='amber'>sin tiquetes vinculados</span>";
+  return `<div class="ds-ledger" style="border-bottom:1px solid var(--border);padding:10px 0">
+    <div class="ln" style="border:none;align-items:flex-start;gap:10px;flex-wrap:wrap">
+      <div style="min-width:0">
+        <b>🧾 ${esc(f.numero)}</b> · ${dsDay(f.fecha)} · <b>${cop(f.total)}</b>
+        <span class="ds-pill ${ok ? "g" : f.estado_cruce === "sin_tiquetes" ? "a" : "r"}" style="margin-left:6px">${ok ? "Cuadra con sus tiquetes" : f.estado_cruce === "sin_tiquetes" ? "Sin tiquetes" : "Diferencia " + cop(f.dif)}</span>
+        ${f.verificada_dian ? `<span class="ds-pill g">✓ DIAN</span>` : `<span class="ds-pill m">DIAN sin verificar</span>`}
+        <div class="ds-meta" style="margin-top:3px">Tiquetes: ${tqs}${f.qty_factura ? ` · ${f.qty_factura} u. factura / ${f.qty_tiquetes} u. tiquetes` : ""}${f.iva ? ` · IVA ${cop(f.iva)}` : ""}</div>
+        ${f.cufe ? `<div class="ds-meta" style="word-break:break-all">CUFE ${esc(f.cufe.slice(0, 24))}… <a href="${dsDian(f.cufe)}" target="_blank" rel="noopener">verificar en la DIAN ↗</a></div>` : ""}
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${f.doc_id ? `<button class="ds-btn sm" onclick="dsDocVer('${f.doc_id}')">PDF</button>` : ""}
+        ${f.xml_doc_id ? `<button class="ds-btn sm" onclick="dsDocVer('${f.xml_doc_id}')">XML</button>` : ""}
+        ${adm ? `<button class="ds-btn sm" onclick="dsFxModal('${f.id}')">Tiquetes</button>
+        ${f.verificada_dian ? "" : `<button class="ds-btn sm ghost" onclick="dsFxDian('${f.id}')" title="Marcar como verificada en el catálogo de la DIAN">✓ DIAN</button>`}
+        <button class="ds-link" onclick="dsFxBorrar('${f.id}')" title="Eliminar factura">✕</button>` : ""}
+      </div>
+    </div>
+  </div>`;
+}
+
+// — Lectura de PDF en el navegador (pdf.js) —
+let DS_PDFJS = null;
+function dsPdfJs() {
+  if (DS_PDFJS) return DS_PDFJS;
+  DS_PDFJS = new Promise((ok, ko) => {
+    const s = document.createElement("script");
+    s.src = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+    s.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"; ok(window.pdfjsLib); };
+    s.onerror = () => { DS_PDFJS = null; ko(new Error("No se pudo cargar el lector de PDF")); };
+    document.head.appendChild(s);
+  });
+  return DS_PDFJS;
+}
+async function dsPdfTexto(file) {
+  const lib = await dsPdfJs();
+  const pdf = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const out = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const pg = await pdf.getPage(n);
+    const tc = await pg.getTextContent();
+    const rows = [];
+    tc.items.forEach(it => {
+      if (!it.str || !it.str.trim()) return;
+      const y = it.transform[5], x = it.transform[4];
+      let r = rows.find(r => Math.abs(r.y - y) <= 2.5);
+      if (!r) { r = { y, items: [] }; rows.push(r); }
+      r.items.push({ x, s: it.str });
+    });
+    rows.sort((a, b) => b.y - a.y).forEach(r => out.push(r.items.sort((a, b) => a.x - b.x).map(i => i.s).join(" ")));
+  }
+  return out.join("\n");
+}
+const dsB64 = file => new Promise((ok, ko) => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result)); fr.onerror = ko; fr.readAsDataURL(file); });
+
+async function dsTqSubir(inp) {
+  const files = [...inp.files]; inp.value = "";
+  const msg = document.getElementById("dsTqMsg");
+  let ok = 0; const errs = [];
+  for (const f of files) {
+    try {
+      if (msg) msg.innerHTML = `<span class="spinner"></span> Leyendo ${esc(f.name)}…`;
+      const texto = await dsPdfTexto(f);
+      await api("/dropship/tiquetes", { method: "POST", body: JSON.stringify({ texto, archivo_b64: await dsB64(f), nombre_archivo: f.name }) });
+      ok++;
+    } catch (e) { errs.push(f.name + ": " + e.message); }
+  }
+  if (msg) msg.textContent = "";
+  if (errs.length) alert(errs.join("\n"));
+  if (ok) { DS_TAB = "tiquetes"; renderDropship(true); }
+}
+
+async function dsTqSku(tid, idx, sku) {
+  try { await api("/dropship/tiquetes/" + tid, { method: "PATCH", body: JSON.stringify({ lineas: [{ idx, sku }] }) }); renderDropship(true); }
+  catch (e) { alert(e.message); renderDropship(true); }
+}
+async function dsTqAprobar(tid) {
+  const t = (DS.tiquetes || []).find(x => x.id === tid); if (!t) return;
+  const aviso = t.n_alertas ? `\n\n⚠️ ${t.n_alertas} producto(s) no cuadran con las ventas. Si apruebas, se le debe a De Rocha lo que dice el tiquete.` : "";
+  if (!confirm(`¿Aprobar el pago del tiquete ${t.numero} por ${cop(t.total)}?${aviso}`)) return;
+  try { await api(`/dropship/tiquetes/${tid}/aprobar`, { method: "POST" }); renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+async function dsTqReabrir(tid) {
+  if (!confirm("¿Reabrir el tiquete? Se vuelve a calcular el cruce con las ventas.")) return;
+  try { await api(`/dropship/tiquetes/${tid}/reabrir`, { method: "POST" }); renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+async function dsTqBorrar(tid) {
+  if (!confirm("¿Eliminar este tiquete y su PDF?")) return;
+  try { await api(`/dropship/tiquetes/${tid}`, { method: "DELETE" }); renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+function dsTqPagoModal(tid) {
+  const t = (DS.tiquetes || []).find(x => x.id === tid); if (!t) return;
+  const hoy = new Date(Date.now() - 5 * 3600e3).toISOString().slice(0, 10);
+  openModal(`<h3>Registrar pago del tiquete ${esc(t.numero)}</h3>
+    <div class="sub">Aprobado por ${esc(t.aprobado_por || "—")} · total del tiquete <b>${cop(t.total)}</b></div>
+    <div class="ds-form">
+      <div><label>Monto pagado</label><input id="dsTqM" class="field" type="number" min="1" value="${t.total}"></div>
+      <div><label>Fecha del pago</label><input id="dsTqF" class="field" type="date" value="${hoy}"></div>
+      <div class="full"><label>Nota</label><input id="dsTqN" class="field" placeholder="Ej. transferencia Bancolombia"></div>
+    </div>
+    <div class="ds-mrow"><button class="ds-btn ghost" onclick="closeModal()">Cancelar</button><button class="ds-btn pri" onclick="dsTqPagoSave('${tid}')">Registrar pago</button></div>`);
+}
+async function dsTqPagoSave(tid) {
+  const monto = parseFloat(document.getElementById("dsTqM").value || "0");
+  if (!(monto > 0)) return alert("Escribe el monto.");
+  try {
+    await api(`/dropship/tiquetes/${tid}/pago`, { method: "POST", body: JSON.stringify({ monto, fecha: document.getElementById("dsTqF").value, nota: document.getElementById("dsTqN").value }) });
+    closeModal(); renderDropship(true);
+  } catch (e) { alert(e.message); }
+}
+
+async function dsDocVer(did) {
+  try {
+    const d = await api("/dropship/docs/" + did);
+    const bin = atob(d.b64); const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([u8], { type: d.mime || "application/pdf" }));
+    window.open(url, "_blank");
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) { alert(e.message); }
+}
+
+// — Facturas —
+let DS_FX_TMP = null;
+async function dsFxSubir(inp) {
+  const files = [...inp.files]; inp.value = "";
+  if (!files.length) return;
+  const pdf = files.find(f => /pdf$/i.test(f.name) || f.type === "application/pdf");
+  const xml = files.find(f => /xml$/i.test(f.name) || /xml/.test(f.type));
+  const msg = document.getElementById("dsTqMsg");
+  try {
+    if (msg) msg.innerHTML = `<span class="spinner"></span> Leyendo la factura…`;
+    const body = { tiquetes: [] };
+    let info = {};
+    if (pdf) {
+      body.texto = await dsPdfTexto(pdf); body.archivo_b64 = await dsB64(pdf); body.nombre_archivo = pdf.name; body.mime = "application/pdf";
+      info = await api("/dropship/facturas/leer", { method: "POST", body: JSON.stringify({ texto: body.texto }) });
+    }
+    if (xml) {
+      body.xml_b64 = await dsB64(xml); body.xml_nombre = xml.name;
+      const tx = await xml.text();
+      const g = rx => (tx.match(rx) || [])[1] || "";
+      info.numero = info.numero || g(/<cbc:ID[^>]*>([A-Z]{1,6}\d+)<\/cbc:ID>/);
+      info.cufe = info.cufe || g(/<cbc:UUID[^>]*>([0-9a-fA-F]{60,})<\/cbc:UUID>/).toLowerCase();
+      info.fecha = info.fecha || g(/<cbc:IssueDate>(\d{4}-\d{2}-\d{2})<\/cbc:IssueDate>/);
+      const tt = g(/<cbc:PayableAmount[^>]*>([\d.]+)<\/cbc:PayableAmount>/); if (!info.total && tt) info.total = Math.round(parseFloat(tt));
+    }
+    DS_FX_TMP = { body, info };
+    dsFxNuevaModal();
+  } catch (e) { alert(e.message); }
+  if (msg) msg.textContent = "";
+}
+function dsFxTqChecks(sel) {
+  const tq = (DS.tiquetes || []).slice().sort((a, b) => (a.fecha || "").localeCompare(b.fecha || ""));
+  return tq.map(t => `<label style="display:flex;gap:8px;align-items:center;padding:5px 0;border-bottom:1px dashed var(--border);font-size:12.5px">
+    <input type="checkbox" class="dsFxT" value="${t.id}" data-total="${t.total}" ${sel.includes(t.id) ? "checked" : ""} onchange="dsFxSuma()">
+    <span style="flex:1">Tiquete <b>${esc(t.numero)}</b> · ${dsDay(t.fecha)} ${t.historico ? "· histórico" : ""} · ${esc((DS_TQ_EST[t.estado] || [t.estado])[0])}${(t.facturas || []).length ? ` · ya en ${t.facturas.map(f => esc(f.numero)).join(", ")}` : ""}</span><b>${cop(t.total)}</b></label>`).join("") || `<div class="ds-empty">No hay tiquetes cargados.</div>`;
+}
+function dsFxSuma() {
+  const el = document.getElementById("dsFxSum"); if (!el) return;
+  const s = [...document.querySelectorAll(".dsFxT:checked")].reduce((a, c) => a + parseFloat(c.dataset.total || 0), 0);
+  const tot = parseFloat((document.getElementById("dsFxTot") || {}).value || 0);
+  el.innerHTML = `Suma de tiquetes: <b>${cop(s)}</b> · factura <b>${cop(tot)}</b> · ${Math.abs(s - tot) <= 2 ? "<span class='green'>cuadra ✓</span>" : `<span style="color:#F0567A">diferencia ${cop(tot - s)}</span>`}`;
+}
+function dsFxNuevaModal() {
+  const { info } = DS_FX_TMP;
+  // preselecciona tiquetes sin factura cuya suma da el total de la factura
+  const libres = (DS.tiquetes || []).filter(t => !(t.facturas || []).length).sort((a, b) => (a.fecha || "").localeCompare(b.fecha || ""));
+  let sel = [];
+  const exacto = libres.find(t => Math.abs(t.total - (info.total || 0)) <= 2);
+  if (exacto) sel = [exacto.id];
+  else if (Math.abs(libres.reduce((a, t) => a + t.total, 0) - (info.total || 0)) <= 2) sel = libres.map(t => t.id);
+  openModal(`<h3>Adjuntar factura electrónica</h3>
+    <div class="sub">Revisa lo que se leyó del documento y elige los tiquetes que cubre.</div>
+    <div class="ds-form">
+      <div><label>Número</label><input id="dsFxNum" class="field" value="${esc(info.numero || "")}"></div>
+      <div><label>Fecha</label><input id="dsFxFec" class="field" type="date" value="${esc(info.fecha || "")}"></div>
+      <div><label>Total</label><input id="dsFxTot" class="field" type="number" value="${info.total || ""}" oninput="dsFxSuma()"></div>
+      <div><label>IVA</label><input class="field" disabled value="${info.iva ? cop(info.iva) : "—"}"></div>
+      <div class="full"><label>CUFE</label><input id="dsFxCufe" class="field" value="${esc(info.cufe || "")}"><div class="hint">${info.emisor_nit ? "Emisor NIT " + esc(info.emisor_nit) + (info.emisor_nit !== "901504457" ? " ⚠️ no es De Rocha" : " · De Rocha ✓") : ""}${info.receptor_nit ? " · Receptor NIT " + esc(info.receptor_nit) + (info.receptor_nit !== "900858686" ? " ⚠️ no es INOUT" : " · INOUT ✓") : ""}</div></div>
+      <div class="full"><label>Tiquetes que cubre</label><div style="max-height:220px;overflow:auto">${dsFxTqChecks(sel)}</div><div id="dsFxSum" class="ds-meta" style="margin-top:6px"></div></div>
+    </div>
+    <div class="ds-mrow"><button class="ds-btn ghost" onclick="closeModal()">Cancelar</button><button class="ds-btn pri" onclick="dsFxGuardar()">Guardar factura</button></div>`, true);
+  dsFxSuma();
+}
+async function dsFxGuardar() {
+  const b = Object.assign({}, DS_FX_TMP.body, {
+    numero: document.getElementById("dsFxNum").value.trim(), fecha: document.getElementById("dsFxFec").value,
+    total: parseFloat(document.getElementById("dsFxTot").value || "0") || null, cufe: document.getElementById("dsFxCufe").value.trim(),
+    tiquetes: [...document.querySelectorAll(".dsFxT:checked")].map(c => c.value),
+  });
+  try { await api("/dropship/facturas", { method: "POST", body: JSON.stringify(b) }); closeModal(); DS_FX_TMP = null; DS_TAB = "tiquetes"; renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+function dsFxModal(fid) {
+  const f = (DS.facturas || []).find(x => x.id === fid); if (!f) return;
+  openModal(`<h3>Tiquetes de la factura ${esc(f.numero)}</h3>
+    <div class="sub">Total factura <b>${cop(f.total)}</b></div>
+    <input type="hidden" id="dsFxTot" value="${f.total}">
+    <div style="max-height:300px;overflow:auto">${dsFxTqChecks(f.tiquetes || [])}</div><div id="dsFxSum" class="ds-meta" style="margin-top:6px"></div>
+    <div class="ds-mrow"><button class="ds-btn ghost" onclick="closeModal()">Cancelar</button><button class="ds-btn pri" onclick="dsFxTqSave('${fid}')">Guardar</button></div>`, true);
+  dsFxSuma();
+}
+async function dsFxTqSave(fid) {
+  const tiquetes = [...document.querySelectorAll(".dsFxT:checked")].map(c => c.value);
+  try { await api("/dropship/facturas/" + fid, { method: "PATCH", body: JSON.stringify({ tiquetes }) }); closeModal(); renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+async function dsFxDian(fid) {
+  const f = (DS.facturas || []).find(x => x.id === fid); if (!f) return;
+  if (f.cufe) window.open(dsDian(f.cufe), "_blank");
+  if (!confirm("¿La factura aparece en el catálogo de la DIAN con emisor De Rocha, receptor INOUT y el mismo total? Márcala como verificada.")) return;
+  try { await api("/dropship/facturas/" + fid, { method: "PATCH", body: JSON.stringify({ verificada_dian: true }) }); renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+async function dsFxBorrar(fid) {
+  if (!confirm("¿Eliminar esta factura y sus archivos?")) return;
+  try { await api("/dropship/facturas/" + fid, { method: "DELETE" }); renderDropship(true); }
+  catch (e) { alert(e.message); }
 }
