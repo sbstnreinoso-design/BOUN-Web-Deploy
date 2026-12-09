@@ -1125,27 +1125,91 @@ def _ml_ads_daily(date_list: list) -> dict:
     return out
 
 
-def _ml_thumbs(s, item_ids: list) -> dict:
-    """{item_id → miniatura https} vía multiget de /items."""
-    out = {}
-    from ml_scraper import ML_API
-    for i in range(0, len(item_ids), 20):
-        ch = [x for x in item_ids[i:i + 20] if x]
-        if not ch:
-            continue
-        try:
-            r = s.get(f"{ML_API}/items?ids={','.join(ch)}"
-                      f"&attributes=id,secure_thumbnail,thumbnail", timeout=15)
-            if r.status_code == 200:
+_ML_THUMB_CACHE = {}     # item_id -> url (memoria del proceso; las fotos casi no cambian)
+
+
+def _ml_thumbs(s, item_ids: list, kat: bool = False) -> dict:
+    """{item_id -> miniatura https} vía multiget de /items.
+
+    Antes cualquier 429/401/5xx de ML se tragaba en silencio y el lote de 20
+    quedaba sin foto (en rangos largos, ninguna). Ahora: caché en memoria,
+    reintento con espera en 429/5xx, una renovación de sesión en 401/403 y,
+    si un lote sigue fallando, consulta item por item.
+    """
+    import time as _t
+    from ml_scraper import ML_API, _ml_session_auth, _ml_kat_session_auth
+    out = {i: _ML_THUMB_CACHE[i] for i in item_ids if i in _ML_THUMB_CACHE}
+    pend = [i for i in dict.fromkeys(item_ids) if i and i not in out]
+    st = {"s": s, "reauth": False}
+
+    def _get(url):
+        for intento in range(4):
+            try:
+                r = st["s"].get(url, timeout=15)
+            except Exception:
+                _t.sleep(1 + intento)
+                continue
+            if r.status_code in (401, 403) and not st["reauth"]:
+                st["reauth"] = True
+                try:
+                    s2, _ = (_ml_kat_session_auth(force_refresh=True) if kat
+                             else _ml_session_auth())
+                    if s2:
+                        st["s"] = s2
+                except Exception:
+                    pass
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                _t.sleep(1.5 * (intento + 1))
+                continue
+            return r
+        return None
+
+    def _url_of(bd):
+        u = bd.get("secure_thumbnail") or bd.get("thumbnail") or ""
+        if not u:
+            pics = bd.get("pictures") or []
+            if pics:
+                u = pics[0].get("secure_url") or pics[0].get("url") or ""
+        if u.startswith("http://"):
+            u = "https://" + u[7:]
+        return u
+
+    sueltos = 60    # tope de consultas item por item por llamada
+    for i in range(0, len(pend), 20):
+        ch = pend[i:i + 20]
+        r = _get(f"{ML_API}/items?ids={','.join(ch)}"
+                 f"&attributes=id,secure_thumbnail,thumbnail")
+        faltan = list(ch)
+        if r is not None and r.status_code == 200:
+            try:
                 for e in r.json():
                     bd = e.get("body", {}) or {}
-                    u = bd.get("secure_thumbnail") or bd.get("thumbnail") or ""
-                    if u.startswith("http://"):
-                        u = "https://" + u[7:]
-                    if bd.get("id"):
+                    u = _url_of(bd)
+                    if bd.get("id") and u:
                         out[bd["id"]] = u
-        except Exception:
-            pass
+                        _ML_THUMB_CACHE[bd["id"]] = u
+            except Exception:
+                pass
+            faltan = [x for x in ch if x not in out]
+        # Respaldo: item por item para lo que el multiget no devolvió.
+        for iid in faltan:
+            if sueltos <= 0:
+                break
+            sueltos -= 1
+            r1 = _get(f"{ML_API}/items/{iid}"
+                      f"?attributes=id,secure_thumbnail,thumbnail,pictures")
+            if r1 is not None and r1.status_code == 200:
+                try:
+                    u = _url_of(r1.json() or {})
+                    if u:
+                        out[iid] = u
+                        _ML_THUMB_CACHE[iid] = u
+                except Exception:
+                    pass
+    if pend and not any(x in out for x in pend):
+        print("[ventas] _ml_thumbs: 0/%d miniaturas (%s)"
+              % (len(pend), "KAT" if kat else "BOUN"), flush=True)
     return out
 
 
@@ -1258,7 +1322,7 @@ def _ml_daily_sales(days: int = 14, date_from: str = None,
             for t in x["top"]:
                 all_ids.add(t["item_id"])
         # miniaturas de los productos top
-        thumbs = _ml_thumbs(s, list(all_ids)) if all_ids else {}
+        thumbs = _ml_thumbs(s, list(all_ids), kat=kat) if all_ids else {}
         for x in dias:
             for t in x["top"]:
                 # Conservar item_id: la web de ofertas relámpago lo usa para
