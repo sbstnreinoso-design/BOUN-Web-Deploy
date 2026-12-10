@@ -66,6 +66,7 @@ DEF_CFG = {
     # tiquete 2628-14-000388 + ajuste). Los tiquetes posteriores se cruzan con
     # las ventas; los anteriores quedan como histórico.
     "corte_conciliado": "2026-12-01 13:42",
+    "fala_comision_pct": 15,    # % comisión Falabella (liquidaciones dic-2026: 15 % hogar, 14 % tapones)
 }
 
 # Tarifas Derocha Express (Flex). Las zonas específicas se evalúan ANTES que
@@ -1005,6 +1006,8 @@ def sync_ventas(full: bool = False) -> dict:
     for k, v in list(ventas.items()):
         if k in vistos or v.get("estado") in ("entregada", "cancelada", "devuelta"):
             continue
+        if v.get("acct") == "fala":
+            continue          # Falabella se refresca en su propio bloque
         od = _ml("/orders/%s" % v["order_id"], v.get("acct") or "boun")
         if not od:
             continue
@@ -1012,6 +1015,24 @@ def sync_ventas(full: bool = False) -> dict:
             if ((oi.get("item") or {}).get("id") or "").upper() == v.get("item_id"):
                 ventas[k] = _venta_from(v.get("acct") or "boun", od, oi, v["sku"],
                                         prods, tarifas, ventas)
+    # Falabella: De Rocha también despacha esas órdenes.
+    fala_sin = []
+    try:
+        import dropship_fala as _fala
+        desde_f = desde
+        if not estado.get("fala_hasta"):      # primera lectura: todo el histórico
+            try:
+                desde_f = datetime.fromisoformat(cfg.get("desde") or DEF_CFG["desde"]).replace(tzinfo=TZ)
+            except Exception:
+                pass
+        n_f, err_f, fala_sin = _fala.leer(desde_f, prods, ventas)
+        if not err_f:
+            estado["fala_hasta"] = now.isoformat()
+        nuevas += n_f
+        if err_f:
+            errores.append(err_f)
+    except Exception as e:
+        errores.append("Falabella: %s" % str(e)[:100])
     # Un envío Flex con varias órdenes (pack) se le paga al proveedor UNA vez.
     por_envio = {}
     for k in sorted(ventas):
@@ -1025,7 +1046,8 @@ def sync_ventas(full: bool = False) -> dict:
     with _LOCK:
         _put(K_VENTAS, ventas)
     estado.update({"ventas_ts": _iso(), "ventas_hasta": now.isoformat(),
-                   "ventas_error": "; ".join(errores)[:200]})
+                   "ventas_error": "; ".join(errores)[:200],
+                   "fala_sin": fala_sin[:40]})
     _put(K_SYNC, estado)
     return {"ok": not errores, "nuevas": nuevas, "total": len(ventas),
             "errores": errores}
@@ -1373,6 +1395,7 @@ class CfgIn(BaseModel):
     dropi_base: Optional[str] = None
     sync_min: Optional[int] = None
     corte_conciliado: Optional[str] = None
+    fala_comision_pct: Optional[float] = None
     tarifas: Optional[List[TarifaIn]] = None
     dropi_token: Optional[str] = None
     borrar_token: Optional[bool] = None
@@ -1753,7 +1776,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         cfg = _get(K_CFG, {}) or {}
         for k in ("proveedor", "colchon_pct", "colchon_min", "desde",
                   "ganador_ventas30", "ganador_margen_pct", "dropi_base", "sync_min",
-                  "corte_conciliado"):
+                  "corte_conciliado", "fala_comision_pct"):
             if k in d and d[k] is not None:
                 cfg[k] = d[k]
         if "colchon_pct" in cfg:
@@ -1792,6 +1815,8 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         return res
 
     tiq.register(r, current_user, admin)
+    import dropship_fala as fala
+    fala.register(r, current_user, admin)
 
     threading.Thread(target=_loop, daemon=True).start()
     return r

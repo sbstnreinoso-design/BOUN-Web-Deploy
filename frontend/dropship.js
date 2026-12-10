@@ -36,7 +36,12 @@ const dsDay = s => {
     (s.length > 10 ? " · " + s.slice(11, 16) : "");
 };
 const dsAcct = a => a === "kat" ? `<span class="ds-acct kat">KAT</span>` :
-  a === "shop" ? `<span class="ds-acct shop">SHOP</span>` : `<span class="ds-acct boun">BOUN</span>`;
+  a === "shop" ? `<span class="ds-acct shop">SHOP</span>` :
+  a === "fala" ? `<span class="ds-acct" style="background:rgba(170,214,58,.16);color:#AAD63A">FALA</span>` : `<span class="ds-acct boun">BOUN</span>`;
+// Enlace a la orden según el canal
+const dsOrd = (acct, oid) => acct === "fala"
+  ? `<a href="https://sellercenter.falabella.com/order" target="_blank" rel="noopener" title="Buscar la orden ${esc(oid)} en Seller Center">#${esc(String(oid).slice(-7))} ↗</a>`
+  : `<a href="https://www.mercadolibre.com.co/ventas/${esc(oid)}/detalle" target="_blank" rel="noopener">#${esc(String(oid).slice(-6))} ↗</a>`;
 
 async function refreshDropshipBadge() {
   try {
@@ -223,6 +228,7 @@ function dsDrawInventario() {
 function dsVentaPasa(x) {
   if (DS_VF === "flex") return x.envio === "flex";
   if (DS_VF === "agencia") return x.envio === "agencia";
+  if (DS_VF === "fala") return x.acct === "fala";
   if (DS_VF === "despachar") return x.estado === "por despachar";
   if (DS_VF === "revisar") return x.sin_tarifa || x.excluir || x.envio_override != null;
   return true;
@@ -232,14 +238,14 @@ function dsDrawVentas() {
   const all = DS.ventas || [];
   const lista = all.filter(dsVentaPasa);
   const n = f => all.filter(x => { const o = DS_VF; DS_VF = f; const r = dsVentaPasa(x); DS_VF = o; return r; }).length;
-  const chips = [["todas", "Todas"], ["flex", "Flex"], ["agencia", "Agencia"], ["despachar", "Por despachar"], ["revisar", "Ajustadas / sin tarifa"]]
+  const chips = [["todas", "Todas"], ["flex", "Flex"], ["agencia", "Agencia"], ["fala", "Falabella"], ["despachar", "Por despachar"], ["revisar", "Ajustadas / sin tarifa"]]
     .map(([id, t]) => `<button class="ds-chip ${DS_VF === id ? "on" : ""}" onclick="DS_VF='${id}';drawDropship()">${t} · ${n(id)}</button>`).join("");
   const rows = lista.map(x => {
     const [el, ec] = DS_EST[x.estado] || [x.estado || "—", "m"];
     const tach = !x.cuenta;
-    const envio = x.envio === "flex" ? `<span class="ds-pill b">Flex</span>` : x.envio === "full" ? `<span class="ds-pill v">Full</span>` : `<span class="ds-pill m">Agencia</span>`;
+    const envio = x.envio === "flex" ? `<span class="ds-pill b">Flex</span>` : x.envio === "full" ? `<span class="ds-pill v">Full</span>` : x.envio === "falabella" ? `<span class="ds-pill g">Falabella</span>` : `<span class="ds-pill m">Agencia</span>`;
     return `<tr style="${tach ? "opacity:.5" : ""}">
-      <td style="white-space:nowrap"><div style="font-weight:700">${dsDay(x.fecha)}</div><div class="ds-meta">${dsAcct(x.acct)} <a href="https://www.mercadolibre.com.co/ventas/${esc(x.order_id)}/detalle" target="_blank" rel="noopener">#${esc(String(x.order_id).slice(-6))} ↗</a></div></td>
+      <td style="white-space:nowrap"><div style="font-weight:700">${dsDay(x.fecha)}</div><div class="ds-meta">${dsAcct(x.acct)} ${dsOrd(x.acct, x.order_id)}</div></td>
       <td style="min-width:190px"><span class="ds-sku">${esc(x.sku)}</span><div class="ds-meta" style="margin-top:3px">${esc(x.titulo)}</div>${x.nota ? `<div class="ds-meta amber">📝 ${esc(x.nota)}</div>` : ""}${x.tiquete ? `<div class="ds-meta"><span class="ds-pill g" style="padding:0 6px">🎫 ${esc(x.tiquete)}</span></div>` : ""}</td>
       <td class="c ds-num">${x.qty}</td>
       <td>${envio}<div class="ds-meta">${esc(x.envio === "flex" ? (x.zona || "") + (x.localidad && x.localidad !== x.zona ? " · " + x.localidad : "") : (x.zona || ""))}</div></td>
@@ -258,7 +264,7 @@ function dsDrawVentas() {
   const envTot = all.filter(x => x.cuenta).reduce((a, x) => a + (x.envio_proveedor || 0), 0);
 
   const tabla = `<div class="ds-card">
-    <div class="ds-card-h"><div><div class="t">Ventas dropshipping</div><div class="d">Leídas de MercadoLibre (BOUN y KAT). Neto ML estimado = precio − comisión − envío cobrado por ML (antes de impuestos).</div></div><div class="ds-chips">${chips}</div></div>
+    <div class="ds-card-h"><div><div class="t">Ventas dropshipping ${isAdmin() ? `<button class="ds-btn sm ghost" style="margin-left:6px" onclick="dsFalaModal()">Productos Falabella${((DS.sync || {}).fala_sin || []).length ? ` · <span class="amber">${DS.sync.fala_sin.length} sin asociar</span>` : ""}</button>` : ""}</div><div class="d">Leídas de MercadoLibre (BOUN y KAT) y Falabella. Neto ML estimado = precio − comisión − envío cobrado por ML (antes de impuestos).</div></div><div class="ds-chips">${chips}</div></div>
     ${lista.length ? `<div class="ds-scroll"><table class="ds-table stack" style="min-width:860px">
       <thead><tr><th>Fecha</th><th>Producto</th><th class="c">Und</th><th>Envío</th><th>Estado</th><th class="r">Debes al proveedor</th><th class="r">Neto ML</th><th class="r">Utilidad</th>${isAdmin() ? "<th></th>" : ""}</tr></thead>
       <tbody>${rows}</tbody>
@@ -809,7 +815,7 @@ function dsDrawTiquetes() {
     <div class="ds-card-h"><div><div class="t">Ventas sin tiquete</div><div class="d">Ventas después del corte conciliado que ningún tiquete cubre todavía. Las marcadas ⚠️ son anteriores al último tiquete: De Rocha no las cobró (¿pendientes o no despachadas?).</div></div></div>
     ${sin.length ? `<div class="ds-scroll"><table class="ds-table stack" style="min-width:640px"><thead><tr><th>Fecha</th><th>Producto</th><th class="c">Und</th><th>Estado</th><th class="r">Estimado app</th></tr></thead><tbody>
       ${sin.map(x => { const [el, ec] = DS_EST[x.estado] || [x.estado || "—", "m"]; return `<tr>
-        <td style="white-space:nowrap">${x.antes_ultimo ? "⚠️ " : ""}<b>${dsDay(x.fecha)}</b><div class="ds-meta">${dsAcct(x.acct)} <a href="https://www.mercadolibre.com.co/ventas/${esc(x.order_id)}/detalle" target="_blank" rel="noopener">#${esc(String(x.order_id).slice(-6))} ↗</a></div></td>
+        <td style="white-space:nowrap">${x.antes_ultimo ? "⚠️ " : ""}<b>${dsDay(x.fecha)}</b><div class="ds-meta">${dsAcct(x.acct)} ${dsOrd(x.acct, x.order_id)}</div></td>
         <td><span class="ds-sku">${esc(x.sku)}</span><div class="ds-meta">${esc(x.titulo || "")}</div></td>
         <td class="c ds-num">${x.qty}</td><td><span class="ds-pill ${ec}">${esc(el)}</span></td><td class="r ds-num">${cop(x.debe)}</td></tr>`; }).join("")}
       </tbody></table></div>` : `<div class="ds-empty">Todas las ventas posteriores al corte están en algún tiquete.</div>`}
@@ -834,7 +840,7 @@ function dsTqCard(t) {
     const skuCell = editable
       ? `<select class="field" style="height:30px;font-size:11.5px;max-width:250px" onchange="dsTqSku('${t.id}',${i},this.value)">${opts(sku)}</select>${!l.sku && l.sku_sugerido ? `<div class="ds-meta">sugerido automáticamente</div>` : ""}`
       : (sku ? `<span class="ds-sku">${esc(sku)}</span>` : `<span class="muted">—</span>`);
-    const vlist = (l.ventas_det || []).map(v => `${dsAcct(v.acct)} <a href="https://www.mercadolibre.com.co/ventas/${esc(v.order_id)}/detalle" target="_blank" rel="noopener">#${esc(String(v.order_id).slice(-6))}</a> ${dsDay(v.fecha)} · ${v.qty} u. · ${esc(v.estado || "")}`).join("<br>");
+    const vlist = (l.ventas_det || []).map(v => `${dsAcct(v.acct)} ${dsOrd(v.acct, v.order_id)} ${dsDay(v.fecha)} · ${v.qty} u. · ${esc(v.estado || "")}`).join("<br>");
     return `<tr>
       <td style="min-width:180px"><b style="font-size:12px">${esc(l.nombre)}</b>${l.producto && sku ? `<div class="ds-meta">${esc(l.producto.slice(0, 60))}</div>` : ""}</td>
       <td>${skuCell}</td>
@@ -1094,5 +1100,30 @@ async function dsFxDian(fid) {
 async function dsFxBorrar(fid) {
   if (!confirm("¿Eliminar esta factura y sus archivos?")) return;
   try { await api("/dropship/facturas/" + fid, { method: "DELETE" }); renderDropship(true); }
+  catch (e) { alert(e.message); }
+}
+
+// ── Falabella: qué artículos vendidos son dropshipping ──────────────────────
+async function dsFalaModal() {
+  openModal(`<h3>Productos vendidos en Falabella</h3><div class="sub">Leyendo Seller Center (últimos 60 días)…</div><div class="loading"><span class="spinner"></span></div>`, true);
+  let r;
+  try { r = await api("/dropship/falabella/productos?dias=60"); }
+  catch (e) { openModal(`<h3>Productos Falabella</h3><div class="ds-alert red"><span class="ic">⚠️</span><div>${esc(e.message)}</div></div><div class="ds-mrow"><button class="ds-btn ghost" onclick="closeModal()">Cerrar</button></div>`); return; }
+  const prods = (DS.productos || []).filter(p => p.estado !== "migrado").sort((a, b) => a.sku.localeCompare(b.sku));
+  const VIA = { manual: "asociado a mano", sku: "mismo SKU", mapeo: "mapeo Falabella", nombre: "por nombre", propio: "producto propio BOUN", "": "sin asociar" };
+  const rows = (r.items || []).map(it => {
+    const opts = `<option value="">— no es dropshipping —</option>` + prods.map(p => `<option value="${esc(p.sku)}" ${p.sku === it.sku_ds ? "selected" : ""}>${esc(p.sku)} · ${esc((p.nombre || "").slice(0, 36))}</option>`).join("");
+    const pill = it.sku_ds ? "g" : it.via === "propio" ? "m" : "a";
+    return `<tr><td><b style="font-size:12px">${esc(it.nombre)}</b><div class="ds-meta">${esc(it.sku_falabella)} · ${it.unidades} u. · última ${dsDay(it.ultima)}</div></td>
+      <td><span class="ds-pill ${pill}">${esc(VIA[it.via] || it.via)}</span></td>
+      <td><select class="field" style="height:30px;font-size:11.5px;max-width:260px" onchange="dsFalaMap('${esc(it.sku_falabella)}', this.value)">${opts}</select></td></tr>`;
+  }).join("");
+  openModal(`<h3>Productos vendidos en Falabella</h3>
+    <div class="sub">Los asociados a un SKU DS- entran a las ventas de dropshipping (los despacha De Rocha) y al cruce con los tiquetes. Corrige los que estén mal.</div>
+    ${rows ? `<div class="ds-scroll" style="max-height:420px"><table class="ds-table"><thead><tr><th>Artículo en Falabella</th><th>Cómo se reconoció</th><th>Producto dropshipping</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="ds-empty">No hay ventas en Falabella en los últimos 60 días.</div>`}
+    <div class="ds-mrow"><button class="ds-btn pri" onclick="closeModal();dsSync()">Listo · releer ventas</button></div>`, true);
+}
+async function dsFalaMap(fsku, sku) {
+  try { await api("/dropship/falabella/map", { method: "POST", body: JSON.stringify({ sku_falabella: fsku, sku_ds: sku }) }); }
   catch (e) { alert(e.message); }
 }
