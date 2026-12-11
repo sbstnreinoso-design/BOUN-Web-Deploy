@@ -2013,47 +2013,77 @@ def get_my_items_basic(progress=None, acct="boun") -> dict:
              "sold_quantity,available_quantity,shipping,"
              "user_product_id,inventory_id,catalog_listing,seller_custom_field,"
              "attributes,variations")
+    def _row_of(b):
+        return {
+            "item_id": b["id"],
+            "title":   b.get("title", "") or "",
+            "price":   b.get("price", 0) or 0,
+            "status":  b.get("status", "") or "",
+            # SKU declarado por el vendedor en ML (para verificar el mapeo, no
+            # solo su existencia). seller_custom_field → SELLER_SKU → variación.
+            "sku":     _sku_of(b),
+            "thumbnail": (b.get("secure_thumbnail")
+                          or b.get("thumbnail", "")
+                          or "").replace("http://", "https://"),
+            "sold_total": b.get("sold_quantity", 0) or 0,
+            "inventory": b.get("available_quantity", 0) or 0,
+            "logistic_type": (b.get("shipping") or {})
+                .get("logistic_type", "") or "",
+            "upid": b.get("user_product_id", "") or "",
+            "inventory_id": b.get("inventory_id", "") or "",
+            "catalog": bool(b.get("catalog_listing")),
+        }
+
+    import time as _t
+    leidos = set()
     for i in range(0, len(item_ids), 20):
         batch = item_ids[i:i + 20]
-        try:
-            r = s.get(f"{ML_API}/items?ids={','.join(batch)}"
-                      f"&attributes={attrs}", timeout=20)
-            # Mismo caso que arriba: si el token vence a mitad del multiget, se
-            # refresca y se repite el lote en vez de perder esas publicaciones.
-            if r.status_code in (401, 403) and not reintento_auth:
-                reintento_auth = True
-                s2, uid2 = _reauth()
-                if s2:
-                    s, uid = s2, (uid2 or uid)
-                    r = s.get(f"{ML_API}/items?ids={','.join(batch)}"
-                              f"&attributes={attrs}", timeout=20)
-            if r.status_code == 200:
-                for entry in r.json():
-                    if entry.get("code") == 200:
-                        b = entry["body"]
-                        items.append({
-                            "item_id": b["id"],
-                            "title":   b.get("title", "") or "",
-                            "price":   b.get("price", 0) or 0,
-                            "status":  b.get("status", "") or "",
-                            # SKU declarado por el vendedor en ML (para verificar
-                            # el mapeo, no solo su existencia). Lee seller_custom_field,
-                            # y si está vacío, SELLER_SKU / SKU de variación.
-                            "sku":     _sku_of(b),
-                            "thumbnail": (b.get("secure_thumbnail")
-                                          or b.get("thumbnail", "")
-                                          or "").replace("http://", "https://"),
-                            "sold_total": b.get("sold_quantity", 0) or 0,
-                            "inventory": b.get("available_quantity", 0) or 0,
-                            "logistic_type": (b.get("shipping") or {})
-                                .get("logistic_type", "") or "",
-                            "upid": b.get("user_product_id", "") or "",
-                            "inventory_id": b.get("inventory_id", "") or "",
-                            "catalog": bool(b.get("catalog_listing")),
-                        })
-        except Exception:
-            continue
+        # Hasta 3 intentos por lote: antes un lote que fallaba (429/5xx/timeout)
+        # se saltaba en silencio y el canal quedaba "ok" pero INCOMPLETO, lo que
+        # inflaba Mapeo con huérfanos falsos (dic-2026: 223 de 363 vínculos).
+        for intento in range(3):
+            pend_b = [x for x in batch if x not in leidos]
+            if not pend_b:
+                break
+            try:
+                r = s.get(f"{ML_API}/items?ids={','.join(pend_b)}"
+                          f"&attributes={attrs}", timeout=20)
+                # Si el token vence a mitad del multiget, se refresca y se repite.
+                if r.status_code in (401, 403) and not reintento_auth:
+                    reintento_auth = True
+                    s2, uid2 = _reauth()
+                    if s2:
+                        s, uid = s2, (uid2 or uid)
+                        continue
+                if r.status_code == 200:
+                    for entry in r.json():
+                        if entry.get("code") == 200 and entry.get("body"):
+                            b = entry["body"]
+                            if b.get("id") and b["id"] not in leidos:
+                                leidos.add(b["id"])
+                                items.append(_row_of(b))
+            except Exception:
+                pass
+            if all(x in leidos for x in batch):
+                break
+            _t.sleep(1.5 * (intento + 1))
         _say(f"Cargando… {min(i+20, len(item_ids))}/{len(item_ids)}")
+
+    # Rescate uno a uno de lo que el multiget no devolvió.
+    for iid in [x for x in item_ids if x not in leidos]:
+        for intento in range(2):
+            try:
+                rr = s.get(f"{ML_API}/items/{iid}?attributes={attrs}", timeout=15)
+                if rr.status_code == 200 and rr.json().get("id"):
+                    leidos.add(iid)
+                    items.append(_row_of(rr.json()))
+                    break
+                if rr.status_code == 404:
+                    break
+            except Exception:
+                pass
+            _t.sleep(1.0)
+    faltantes = [x for x in item_ids if x not in leidos]
 
     # Rescate del SKU por variación (solo cuenta KAT): el multiget por lote NO
     # devuelve seller_custom_field/attributes de las variaciones. Para las pubs
@@ -2072,4 +2102,7 @@ def get_my_items_basic(progress=None, acct="boun") -> dict:
             except Exception:
                 continue
 
-    return {"ok": True, "items": items}
+    # `faltantes`: ids que ML listó pero no se pudieron leer. Mapeo NO los juzga
+    # como huérfanos (no se puede afirmar que no existan).
+    return {"ok": True, "items": items, "faltantes": faltantes,
+            "listados": len(item_ids)}

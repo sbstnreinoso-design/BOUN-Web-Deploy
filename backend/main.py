@@ -600,7 +600,8 @@ def _fetch_channel_items() -> tuple:
             for it in r["items"]:
                 it["channel"] = "mercadolibre"
                 items.append(it)
-            ch_status["mercadolibre"] = {"ok": True, "n": len(r["items"])}
+            ch_status["mercadolibre"] = {"ok": True, "n": len(r["items"]),
+                                         "faltantes": r.get("faltantes") or []}
         else:
             ch_status["mercadolibre"] = {"ok": False, "error": r.get("error")}
     except Exception as e:
@@ -628,7 +629,8 @@ def _fetch_channel_items() -> tuple:
                 for it in rk["items"]:
                     it["channel"] = "mercadolibre_kat"
                     items.append(it)
-                ch_status["mercadolibre_kat"] = {"ok": True, "n": len(rk["items"])}
+                ch_status["mercadolibre_kat"] = {"ok": True, "n": len(rk["items"]),
+                                                 "faltantes": rk.get("faltantes") or []}
             else:
                 _kerr = rk.get("error") or _kat_error() or "fallo desconocido"
                 ch_status["mercadolibre_kat"] = {
@@ -2902,6 +2904,15 @@ def _ds_disp(codigo: str):
         return None
 
 
+def _ds_sin_control(codigo: str) -> bool:
+    """Dropshipping De Rocha sin stock leído: el motor no descuenta bodegas ni
+    escribe stock en sus publicaciones (aunque estén vinculadas)."""
+    try:
+        return bool(dropship.sin_control(codigo))
+    except Exception:
+        return False
+
+
 def _pending_cola(codigo: str) -> int:
     rows = db._sb_get("cola_bodega?codigo_boun=eq.%s&estado=eq.pendiente&"
                       "select=cantidad" % _q_(codigo)) or []
@@ -2999,6 +3010,11 @@ def _apply_plan(codigo: str, plan: dict, order_id: str = "",
     permitidos = set(force) if force else _sync_apply_channels()
     max_delta = None if ignore_delta else _sync_apply_max_delta()
     out = {"permitidos": sorted(permitidos), "dry": dry, "canales": {}}
+    # Guardia central: un código dropshipping SIN CONTROL nunca recibe
+    # escrituras de stock (cubre ventas, ingresos de bodega, ajustes y scan).
+    if _ds_sin_control(codigo):
+        out["saltado"] = "ds_sin_control"
+        return out
     if not permitidos:
         return out  # nadie habilitado → no escribe (DRY-RUN puro)
     # ── MercadoLibre ──────────────────────────────────────────────────────────
@@ -3342,6 +3358,18 @@ def _process_sale(canal: str, order_id: str, items: list,
         if not prows:
             resultados.append({"codigo": codigo, "skip": True,
                                "motivo": "no_en_inventario_central"})
+            continue
+        # DROPSHIPPING SIN CONTROL (De Rocha sin stock leído): solo se registra
+        # el movimiento; no se tocan bodegas ni se propaga stock a canales.
+        if _ds_sin_control(codigo):
+            db._sb_post("movimiento_stock", {
+                "codigo_boun": codigo, "delta": -cantidad,
+                "motivo": "venta_%s_dropship_sin_control" % canal,
+                "canal": canal, "order_id": str(order_id)})
+            resultados.append({"codigo": codigo, "cantidad": cantidad,
+                               "es_full": bool(es_full), "es_flex": es_flex,
+                               "bodega": "dropship_sin_control",
+                               "skip": True, "motivo": "ds_sin_control"})
             continue
         # DROPSHIPPING: el producto está en la bodega del proveedor (no en las
         # de BOUN). No se toca Bogotá/Yopal/Flex Medellín: se registra el
@@ -5074,6 +5102,9 @@ def _mapeo_audit() -> dict:
             continue
         if (ch, ext) in live:
             continue
+        # Listada por el canal pero no se pudo leer → no se afirma huérfano.
+        if ext in set(ch_status.get(ch, {}).get("faltantes") or []):
+            continue
         linked_code = id2code.get(l.get("product_id")) or ""
         pend.append({
             "channel": ch, "ext_id": ext,
@@ -5103,18 +5134,22 @@ def _mapeo_audit() -> dict:
         vivas = live_by_ch.get(ch, 0)
         mapeadas = sum(1 for (c, e) in linkmap if c == ch and (c, e) in live)
         nlinks = links_by_ch.get(ch, 0)
+        _falt = set(st.get("faltantes") or [])
+        n_nole = sum(1 for (c, e) in linkmap if c == ch and e in _falt
+                     and (c, e) not in live)
         # Cuadre por partida doble cruzando las DOS fuentes:
         #   · feed vivo:  vivas == mapeadas + sin_mapear        (toda viva está o no mapeada)
         #   · tabla links: links == mapeadas + huérfanos         (todo vínculo apunta o no a una viva)
         # La 2ª es la no trivial: si no cuadra, hay vínculos duplicados o basura.
         cuadra = (vivas == mapeadas + n_sin) and (
-            not respondio or nlinks == mapeadas + n_hue)
-        ok_ch = respondio and cuadra and n_sin == 0 and n_cru == 0 and n_hue == 0
+            not respondio or nlinks == mapeadas + n_hue + n_nole)
+        ok_ch = (respondio and cuadra and n_sin == 0 and n_cru == 0
+                 and n_hue == 0 and not _falt)
         recon[ch] = {
             "respondio": respondio, "error": st.get("error") or "",
             "vivas": vivas, "mapeadas": mapeadas, "links": links_by_ch.get(ch, 0),
             "sin_mapear": n_sin, "cruzados": n_cru, "huerfanos": n_hue,
-            "cuadra": cuadra, "ok": ok_ch,
+            "no_leidas": len(_falt), "cuadra": cuadra, "ok": ok_ch,
         }
 
     coherencia = bool(recon) and all(r["ok"] for r in recon.values())
@@ -7691,6 +7726,14 @@ def _scan_reconcile(channels: set, dry: bool, tag: str = "scan"):
         "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
     for i, p in enumerate(prods, 1):
         codigo = p.get("code") or ""
+        if _ds_sin_control(codigo):
+            counts["saltados"] += 1
+            rows.append({"codigo": codigo, "canal": "-", "ref": "",
+                         "actual": None, "objetivo": None, "accion": "saltado",
+                         "detalle": "dropshipping sin control de stock",
+                         "disponible": None})
+            _SCAN_STATE["done"] = i
+            continue
         if _combo_components(codigo):
             # Combo: disponible = cuántos se pueden armar de los componentes.
             disp = _combo_disponible(codigo)

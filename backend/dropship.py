@@ -107,6 +107,7 @@ SEED_PRODUCTS = [
 _LOCK = threading.RLock()
 _SYNC_LOCK = threading.Lock()
 _DISP_CACHE = {"ts": 0.0, "map": {}}
+_SINCTRL_CACHE = {"ts": 0.0, "set": set()}
 _ITEMS_CACHE = {"ts": 0.0, "set": set()}
 _UID = {}           # acct → seller id de ML
 _HOOKS = {"ml_request": None, "propagate": None}
@@ -334,6 +335,29 @@ def is_ds_item(item_id: str = "", seller_sku: str = "") -> bool:
         except Exception:
             pass
     return iid in _ITEMS_CACHE["set"]
+
+
+def sin_control(codigo: str) -> bool:
+    """¿Es un código dropshipping cuyas publicaciones el motor NO debe tocar?
+    (De Rocha sin lectura de stock: el stock de sus publicaciones lo maneja
+    Sebastián a mano / ML Full). Con esto se pueden VINCULAR sus publicaciones
+    en el inventario central (para que Mapeo cuadre) sin que el motor les
+    escriba el stock de las bodegas BOUN (que para ellos es 0 o es mercancía
+    que va a Full)."""
+    cod = (codigo or "").strip().upper()
+    if not cod.startswith("DS-"):
+        return False
+    now = time.time()
+    if now - _SINCTRL_CACHE["ts"] > 30:
+        try:
+            st = set()
+            for p in get_productos():
+                if es_derocha(p) and p.get("stock_proveedor") is None:
+                    st.add((p.get("sku") or "").strip().upper())
+            _SINCTRL_CACHE.update({"ts": now, "set": st})
+        except Exception:
+            pass
+    return cod in _SINCTRL_CACHE["set"]
 
 
 def on_sale(codigo: str, cantidad: int):
