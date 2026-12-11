@@ -229,6 +229,7 @@ function dsVentaPasa(x) {
   if (DS_VF === "flex") return x.envio === "flex";
   if (DS_VF === "agencia") return x.envio === "agencia";
   if (DS_VF === "fala") return x.acct === "fala";
+  if (DS_VF === "full") return x.envio === "full";
   if (DS_VF === "despachar") return x.estado === "por despachar";
   if (DS_VF === "revisar") return x.sin_tarifa || x.excluir || x.envio_override != null;
   return true;
@@ -238,19 +239,19 @@ function dsDrawVentas() {
   const all = DS.ventas || [];
   const lista = all.filter(dsVentaPasa);
   const n = f => all.filter(x => { const o = DS_VF; DS_VF = f; const r = dsVentaPasa(x); DS_VF = o; return r; }).length;
-  const chips = [["todas", "Todas"], ["flex", "Flex"], ["agencia", "Agencia"], ["fala", "Falabella"], ["despachar", "Por despachar"], ["revisar", "Ajustadas / sin tarifa"]]
+  const chips = [["todas", "Todas"], ["flex", "Flex"], ["agencia", "Agencia"], ["fala", "Falabella"], ["full", "Full (propio)"], ["despachar", "Por despachar"], ["revisar", "Ajustadas / sin tarifa"]]
     .map(([id, t]) => `<button class="ds-chip ${DS_VF === id ? "on" : ""}" onclick="DS_VF='${id}';drawDropship()">${t} · ${n(id)}</button>`).join("");
   const rows = lista.map(x => {
     const [el, ec] = DS_EST[x.estado] || [x.estado || "—", "m"];
     const tach = !x.cuenta;
-    const envio = x.envio === "flex" ? `<span class="ds-pill b">Flex</span>` : x.envio === "full" ? `<span class="ds-pill v">Full</span>` : x.envio === "falabella" ? `<span class="ds-pill g">Falabella</span>` : `<span class="ds-pill m">Agencia</span>`;
+    const envio = x.envio === "flex" ? `<span class="ds-pill b">Flex</span>` : x.envio === "full" ? `<span class="ds-pill v" title="Sale de inventario propio comprado a De Rocha: no se le debe al proveedor">Full · propio</span>` : x.envio === "falabella" ? `<span class="ds-pill g">Falabella</span>` : `<span class="ds-pill m">Agencia</span>`;
     return `<tr style="${tach ? "opacity:.5" : ""}">
       <td style="white-space:nowrap"><div style="font-weight:700">${dsDay(x.fecha)}</div><div class="ds-meta">${dsAcct(x.acct)} ${dsOrd(x.acct, x.order_id)}</div></td>
       <td style="min-width:190px"><span class="ds-sku">${esc(x.sku)}</span><div class="ds-meta" style="margin-top:3px">${esc(x.titulo)}</div>${x.nota ? `<div class="ds-meta amber">📝 ${esc(x.nota)}</div>` : ""}${x.tiquete ? `<div class="ds-meta"><span class="ds-pill g" style="padding:0 6px">🎫 ${esc(x.tiquete)}</span></div>` : ""}</td>
       <td class="c ds-num">${x.qty}</td>
       <td>${envio}<div class="ds-meta">${esc(x.envio === "flex" ? (x.zona || "") + (x.localidad && x.localidad !== x.zona ? " · " + x.localidad : "") : (x.zona || ""))}</div></td>
       <td><span class="ds-pill ${ec}">${esc(el)}</span></td>
-      <td class="r"><div class="ds-num">${tach ? `<s>${cop(x.costo_producto + (x.envio_proveedor || 0))}</s>` : cop(x.debe)}</div><div class="ds-meta">${x.tiquete ? "según tiquete" + (x.debe_app != null && x.debe_app !== x.debe ? ` · app ${cop(x.debe_app)}` : "") : `${x.qty} × ${cop(x.costo_u)}`}${!x.tiquete && x.envio === "flex" ? " + envío " + (x.sin_tarifa ? '<span class="ds-pill r" style="padding:0 6px">sin tarifa</span>' : cop(x.envio_proveedor) + (x.tarifa_no_cobra ? " (pack)" : "") + (x.envio_override != null ? " ✎" : "")) : ""}</div></td>
+      <td class="r"><div class="ds-num">${x.inventario_propio ? '<span class="muted">—</span>' : tach ? `<s>${cop(x.costo_producto + (x.envio_proveedor || 0))}</s>` : cop(x.debe)}</div><div class="ds-meta">${x.inventario_propio ? `inventario propio · costo ${cop(x.costo_producto)}` : x.tiquete ? "según tiquete" + (x.debe_app != null && x.debe_app !== x.debe ? ` · app ${cop(x.debe_app)}` : "") : `${x.qty} × ${cop(x.costo_u)}`}${!x.inventario_propio && !x.tiquete && x.envio === "flex" ? " + envío " + (x.sin_tarifa ? '<span class="ds-pill r" style="padding:0 6px">sin tarifa</span>' : cop(x.envio_proveedor) + (x.tarifa_no_cobra ? " (pack)" : "") + (x.envio_override != null ? " ✎" : "")) : ""}</div></td>
       <td class="r">${cop(x.neto_ml)}<div class="ds-meta">bruto ${cop(x.bruto)}</div></td>
       <td class="r ds-num" style="color:${x.utilidad >= 0 ? "var(--green)" : "#F0567A"}">${tach ? "—" : cop(x.utilidad)}</td>
       ${isAdmin() ? `<td class="r"><button class="ds-link" onclick="dsVentaModal('${encodeURIComponent(x.key)}')" title="Ajustar">⋯</button></td>` : ""}
@@ -884,9 +885,9 @@ function dsFxRow(f) {
     <div class="ln" style="border:none;align-items:flex-start;gap:10px;flex-wrap:wrap">
       <div style="min-width:0">
         <b>🧾 ${esc(f.numero)}</b> · ${dsDay(f.fecha)} · <b>${cop(f.total)}</b>
-        <span class="ds-pill ${ok ? "g" : f.estado_cruce === "sin_tiquetes" ? "a" : "r"}" style="margin-left:6px">${ok ? "Cuadra con sus tiquetes" : f.estado_cruce === "sin_tiquetes" ? "Sin tiquetes" : "Diferencia " + cop(f.dif)}</span>
+        ${f.estado_cruce === "inventario" ? `<span class="ds-pill v" style="margin-left:6px">Compra de inventario (Full)</span>` : `<span class="ds-pill ${ok ? "g" : f.estado_cruce === "sin_tiquetes" ? "a" : "r"}" style="margin-left:6px">${ok ? "Cuadra con sus tiquetes" : f.estado_cruce === "sin_tiquetes" ? "Sin tiquetes" : "Diferencia " + cop(f.dif)}</span>`}
         ${f.verificada_dian ? `<span class="ds-pill g">✓ DIAN</span>` : `<span class="ds-pill m">DIAN sin verificar</span>`}
-        <div class="ds-meta" style="margin-top:3px">Tiquetes: ${tqs}${f.qty_factura ? ` · ${f.qty_factura} u. factura / ${f.qty_tiquetes} u. tiquetes` : ""}${f.iva ? ` · IVA ${cop(f.iva)}` : ""}</div>
+        <div class="ds-meta" style="margin-top:3px">${f.estado_cruce === "inventario" ? "Mercancía comprada para inventario propio: no entra al saldo de dropshipping" : "Tiquetes: " + tqs}${f.qty_factura ? ` · ${f.qty_factura} u. factura / ${f.qty_tiquetes} u. tiquetes` : ""}${f.iva ? ` · IVA ${cop(f.iva)}` : ""}</div>
         ${f.cufe ? `<div class="ds-meta" style="word-break:break-all">CUFE ${esc(f.cufe.slice(0, 24))}… <a href="${dsDian(f.cufe)}" target="_blank" rel="noopener">verificar en la DIAN ↗</a></div>` : ""}
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1062,7 +1063,8 @@ function dsFxNuevaModal() {
       <div><label>Total</label><input id="dsFxTot" class="field" type="number" value="${info.total || ""}" oninput="dsFxSuma()"></div>
       <div><label>IVA</label><input class="field" disabled value="${info.iva ? cop(info.iva) : "—"}"></div>
       <div class="full"><label>CUFE</label><input id="dsFxCufe" class="field" value="${esc(info.cufe || "")}"><div class="hint">${info.emisor_nit ? "Emisor NIT " + esc(info.emisor_nit) + (info.emisor_nit !== "901504457" ? " ⚠️ no es De Rocha" : " · De Rocha ✓") : ""}${info.receptor_nit ? " · Receptor NIT " + esc(info.receptor_nit) + (info.receptor_nit !== "900858686" ? " ⚠️ no es INOUT" : " · INOUT ✓") : ""}</div></div>
-      <div class="full"><label>Tiquetes que cubre</label><div style="max-height:220px;overflow:auto">${dsFxTqChecks(sel)}</div><div id="dsFxSum" class="ds-meta" style="margin-top:6px"></div></div>
+      <div class="full"><label style="display:flex;gap:8px;align-items:center;text-transform:none"><input type="checkbox" id="dsFxInv" onchange="document.getElementById('dsFxTqBox').style.display=this.checked?'none':''"> Es una <b>compra de inventario</b> (mercancía propia, p. ej. para enviar a Full) — no corresponde a tiquetes de dropshipping</label></div>
+      <div class="full" id="dsFxTqBox"><label>Tiquetes que cubre</label><div style="max-height:220px;overflow:auto">${dsFxTqChecks(sel)}</div><div id="dsFxSum" class="ds-meta" style="margin-top:6px"></div></div>
     </div>
     <div class="ds-mrow"><button class="ds-btn ghost" onclick="closeModal()">Cancelar</button><button class="ds-btn pri" onclick="dsFxGuardar()">Guardar factura</button></div>`, true);
   dsFxSuma();
@@ -1072,6 +1074,7 @@ async function dsFxGuardar() {
     numero: document.getElementById("dsFxNum").value.trim(), fecha: document.getElementById("dsFxFec").value,
     total: parseFloat(document.getElementById("dsFxTot").value || "0") || null, cufe: document.getElementById("dsFxCufe").value.trim(),
     tiquetes: [...document.querySelectorAll(".dsFxT:checked")].map(c => c.value),
+    tipo: (document.getElementById("dsFxInv") || {}).checked ? "inventario" : "dropshipping",
   });
   try { await api("/dropship/facturas", { method: "POST", body: JSON.stringify(b) }); closeModal(); DS_FX_TMP = null; DS_TAB = "tiquetes"; renderDropship(true); }
   catch (e) { alert(e.message); }

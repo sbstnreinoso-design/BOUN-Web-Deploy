@@ -890,7 +890,11 @@ def _venta_from(acct, order, oi, sku, prods, tarifas, ventas_prev):
             estado = "en camino"     # ya lo entregaron a la agencia / transportadora
     p = _find(prods, sku) or {}
     costo_u = prev.get("costo_u")
-    if costo_u is None:
+    if envio == "full":
+        # Full = inventario propio (comprado a De Rocha y enviado a Full):
+        # su costo es el de compra, no el de dropshipping.
+        costo_u = _int(p.get("costo_full") or p.get("costo"), 0) if prev.get("envio") != "full" or costo_u is None else costo_u
+    elif costo_u is None:
         costo_u = _int(p.get("costo"), 0)
     created = order.get("date_created") or ""
     try:
@@ -936,7 +940,13 @@ def calc_venta(v: dict) -> dict:
     cancel_sin_envio = v.get("estado") == "cancelada" and \
         v.get("logistic") != "fulfillment"
     producto = _int(v.get("costo_u"), 0) * _int(v.get("qty"), 1)
-    if v.get("excluir") or cancel_sin_envio:
+    # Ventas Full: salen de inventario propio (ya comprado a De Rocha); no se
+    # le deben al proveedor dropshipping ni entran a los tiquetes.
+    propio = v.get("envio") == "full"
+    if propio:
+        envio_prov = 0
+        sin_tarifa = False
+    if v.get("excluir") or cancel_sin_envio or propio:
         debe = 0
     else:
         debe = producto + envio_prov
@@ -944,8 +954,9 @@ def calc_venta(v: dict) -> dict:
     v["costo_producto"] = producto
     v["debe"] = debe
     v["sin_tarifa"] = bool(sin_tarifa)
+    v["inventario_propio"] = propio
     v["utilidad"] = (0 if (v.get("excluir") or v.get("estado") == "cancelada")
-                     else _int(v.get("neto_ml")) - debe)
+                     else _int(v.get("neto_ml")) - (producto if propio else debe))
     v["cuenta"] = not (v.get("excluir") or v.get("estado") == "cancelada")
     return v
 
@@ -1359,6 +1370,7 @@ class ProductoPatch(BaseModel):
     reclamos_calidad: Optional[int] = None
     link_derocha: Optional[str] = None
     aplicar_costo_ventas: Optional[bool] = None   # pasar el costo nuevo a las ventas ya registradas
+    costo_full: Optional[float] = None            # costo de compra del inventario propio enviado a Full
     sku: Optional[str] = None                     # SKU nuevo (renombrar)
 
 
@@ -1581,6 +1593,8 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         if not p:
             raise HTTPException(404, "No existe %s" % sku)
         d = data.dict(exclude_unset=True)
+        if d.get("costo_full") is not None:
+            p["costo_full"] = _int(d["costo_full"]) or None
         if "costo" in d and _int(d["costo"]) != _int(p.get("costo")):
             p.setdefault("costos_hist", []).append(
                 {"fecha": _iso(), "antes": p.get("costo"), "despues": _int(d["costo"]),
@@ -1634,9 +1648,12 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
             with _LOCK:
                 ventas = _get(K_VENTAS, {}) or {}
                 for v in ventas.values():
-                    if (v.get("sku") or "").upper() == p["sku"].upper() and \
-                            _int(v.get("costo_u"), -1) != _int(p.get("costo")):
-                        v["costo_u"] = _int(p.get("costo"))
+                    if (v.get("sku") or "").upper() != p["sku"].upper():
+                        continue
+                    nuevo = _int(p.get("costo_full") or p.get("costo")) if v.get("envio") == "full" \
+                        else _int(p.get("costo"))
+                    if _int(v.get("costo_u"), -1) != nuevo:
+                        v["costo_u"] = nuevo
                         ventas_act += 1
                 _put(K_VENTAS, ventas)
         if nueva_pub:

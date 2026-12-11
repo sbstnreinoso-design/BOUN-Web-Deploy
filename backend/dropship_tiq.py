@@ -365,6 +365,7 @@ def conciliar(ventas_calc=None):
                         if (v.get("sku") or "").upper() in grupo
                         and v["key"] not in usadas
                         and not v.get("excluir")
+                        and v.get("envio") != "full"
                         and v.get("estado") != "cancelada"
                         and (v.get("fecha") or "") > cut
                         and (not t.get("fecha") or (v.get("fecha") or "") <= t["fecha"])]
@@ -428,7 +429,8 @@ def conciliar(ventas_calc=None):
     ultimo = max([t.get("fecha") or "" for t in tiqs if not t.get("historico")] or [""])
     sin = []
     for v in ventas_calc:
-        if v["key"] in usadas or v.get("excluir") or v.get("estado") in ("cancelada",):
+        if v["key"] in usadas or v.get("excluir") or v.get("estado") in ("cancelada",) \
+                or v.get("envio") == "full":
             continue
         if (v.get("fecha") or "") <= cut:
             continue
@@ -454,7 +456,9 @@ def estado_facturas(tiqs_enr):
         qf = sum(l.get("qty") or 0 for l in (f.get("lineas") or []))
         qt = sum(t.get("qty_total") or 0 for t in ts)
         f["qty_factura"], f["qty_tiquetes"] = qf, qt
-        if not ts:
+        if f.get("tipo") == "inventario":
+            f["estado_cruce"] = "inventario"
+        elif not ts:
             f["estado_cruce"] = "sin_tiquetes"
         elif abs(f["dif"]) <= 2 and (not qf or abs(qf - qt) < 0.01):
             f["estado_cruce"] = "ok"
@@ -542,6 +546,7 @@ class FactIn(BaseModel):
     xml_b64: Optional[str] = ""
     xml_nombre: Optional[str] = ""
     tiquetes: List[str] = []
+    tipo: Optional[str] = "dropshipping"     # "inventario" = compra de mercancía propia (p. ej. para Full)
     numero: Optional[str] = None
     total: Optional[float] = None
     fecha: Optional[str] = None
@@ -550,6 +555,7 @@ class FactIn(BaseModel):
 
 class FactPatch(BaseModel):
     tiquetes: Optional[List[str]] = None
+    tipo: Optional[str] = None
     verificada_dian: Optional[bool] = None
     nota: Optional[str] = None
     numero: Optional[str] = None
@@ -771,7 +777,8 @@ def register(r, current_user, admin):
             f = dict(info)
             f.update({"id": secrets.token_hex(6), "doc_id": did, "xml_doc_id": xid,
                       "nombre_archivo": (data.nombre_archivo or "")[:120],
-                      "tiquetes": [i for i in data.tiquetes if i in tids],
+                      "tiquetes": [] if data.tipo == "inventario" else [i for i in data.tiquetes if i in tids],
+                      "tipo": "inventario" if data.tipo == "inventario" else "dropshipping",
                       "verificada_dian": False, "creado": ds._iso(),
                       "creado_por": user.get("username", ""), "nota": ""})
             facts.append(f)
@@ -788,6 +795,10 @@ def register(r, current_user, admin):
             if data.tiquetes is not None:
                 tids = {t["id"] for t in get_tiquetes()}
                 f["tiquetes"] = [i for i in data.tiquetes if i in tids]
+            if data.tipo is not None:
+                f["tipo"] = "inventario" if data.tipo == "inventario" else "dropshipping"
+                if f["tipo"] == "inventario":
+                    f["tiquetes"] = []
             if data.verificada_dian is not None:
                 f["verificada_dian"] = bool(data.verificada_dian)
                 f["verificada_por"] = user.get("username", "")
