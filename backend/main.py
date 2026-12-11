@@ -5235,12 +5235,68 @@ def _mapeo_run(force=False, report=True) -> dict:
     return audit
 
 
+_MAPEO_BG = {"running": False}
+
+
+def _mapeo_bg_refresh():
+    """Lanza la auditoría en segundo plano (una a la vez)."""
+    if _MAPEO_BG["running"]:
+        return
+    _MAPEO_BG["running"] = True
+
+    def _job():
+        try:
+            _mapeo_run(force=True)
+        except Exception:
+            pass
+        finally:
+            _MAPEO_BG["running"] = False
+    threading.Thread(target=_job, daemon=True).start()
+
+
+def _mapeo_snapshot_db() -> dict:
+    """Último snapshot persistido (mapeo_pendientes sin resolver), para mostrar
+    algo al instante tras un reinicio mientras corre la auditoría."""
+    rows = db._sb_get("mapeo_pendientes?resuelto=eq.false&select=channel,ext_id,"
+                      "title,thumb,link,sku_canal,qty,price,motivo,sugerido_code,"
+                      "detalle,visto_at&order=channel.asc") or []
+    pend = []
+    for r in rows:
+        r = dict(r)
+        r["_meta"] = {"title": r.get("title") or "", "thumb": r.get("thumb") or "",
+                      "qty": r.get("qty") or 0, "price": r.get("price") or 0}
+        pend.append(r)
+    gen = max([r.get("visto_at") or "" for r in rows] or [""])
+    return {"pendientes": pend, "channels": {}, "reconciliacion": {},
+            "coherencia": False, "generado": gen,
+            "n_sin_mapear": sum(1 for p in pend if p.get("motivo") == "sin_mapear"),
+            "n_mal_mapeado": sum(1 for p in pend if p.get("motivo") == "mal_mapeado"),
+            "n_huerfano": sum(1 for p in pend if p.get("motivo") == "huerfano")}
+
+
+def _mapeo_quitar_de_cache(ch: str, ext: str):
+    """Saca una publicación ya resuelta del snapshot en memoria (sin re-escanear)."""
+    d = _MAPEO_CACHE.get("data")
+    if not d:
+        return
+    d["pendientes"] = [p for p in d.get("pendientes", [])
+                       if not (p.get("channel") == ch and p.get("ext_id") == ext)]
+    for k, m in (("n_sin_mapear", "sin_mapear"), ("n_mal_mapeado", "mal_mapeado"),
+                 ("n_huerfano", "huerfano")):
+        d[k] = sum(1 for p in d["pendientes"] if p.get("motivo") == m)
+
+
 @app.get("/api/mapeo")
 def mapeo_get(force: int = 0, user: dict = Depends(_current_user)):
     """Reporte de publicaciones pendientes de mapear + productos para el
-    desplegable. Visitar la sección audita los canales, persiste el snapshot y
-    reporta a Cerebro. Cualquier usuario."""
-    audit = _mapeo_run(force=bool(force))
+    desplegable. Responde AL INSTANTE con el último snapshot y, si está viejo
+    o se pide re-escanear, audita los canales en segundo plano (la lectura de
+    ML con reintentos tarda 1–2 min y el proxy cortaba la petición)."""
+    data = _MAPEO_CACHE.get("data")
+    viejo = (not data) or (time.time() - _MAPEO_CACHE["ts"]) >= _MAPEO_TTL
+    if force or viejo:
+        _mapeo_bg_refresh()
+    audit = data or _mapeo_snapshot_db()
     prods = db._sb_get("inventory_products?select=id,code,name&order=code.asc") or []
     # Foto por producto: la miniatura de su publicacion mas vendida (para el
     # selector con imagenes de la seccion Mapeo).
@@ -5260,6 +5316,8 @@ def mapeo_get(force: int = 0, user: dict = Depends(_current_user)):
                   "name": p.get("name") or "",
                   "thumb": (thumb_by_pid.get(p["id"]) or (0, ""))[1]} for p in prods]
     return {"ok": True, "generado": audit["generado"],
+            "actualizando": bool(_MAPEO_BG["running"]),
+            "desde_snapshot": not bool(data),
             "channels": audit["channels"], "reconciliacion": audit["reconciliacion"],
             "coherencia": audit["coherencia"], "n_sin_mapear": audit["n_sin_mapear"],
             "n_mal_mapeado": audit["n_mal_mapeado"], "n_huerfano": audit["n_huerfano"],
@@ -5791,7 +5849,7 @@ def mapeo_asociar(data: MapeoAsociarIn, user: dict = Depends(_current_user)):
                           "%Y-%m-%dT%H:%M:%SZ")})
     except Exception:
         pass
-    _MAPEO_CACHE["ts"] = 0   # invalida la caché para reflejar el cambio
+    _mapeo_quitar_de_cache(ch, ext)   # refleja el cambio sin re-escanear
     return {"ok": True, "channel": ch, "ext_id": ext, "code": code}
 
 
@@ -5819,7 +5877,7 @@ def mapeo_desvincular(data: MapeoDesvincularIn, user: dict = Depends(_admin)):
                           "%Y-%m-%dT%H:%M:%SZ")})
     except Exception:
         pass
-    _MAPEO_CACHE["ts"] = 0
+    _mapeo_quitar_de_cache(ch, ext)
     return {"ok": True, "channel": ch, "ext_id": ext}
 
 
@@ -9487,7 +9545,7 @@ app.include_router(dropship.build_router(_current_user, _admin, _ml_request,
 
 # Render solo redespliega cuando cambia algo dentro de backend/ (rootDir). Al subir
 # cambios SOLO del frontend, actualiza esta marca para que el deploy se dispare.
-_FRONT_BUILD = "2026-12-11 Dropshipping: ventas Full = inventario propio (no se le deben a De Rocha) y facturas de compra de inventario"
+_FRONT_BUILD = "2026-12-11 Mapeo: carga al instante con el último resultado y re-escanea en segundo plano"
 _FRONT = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 
 

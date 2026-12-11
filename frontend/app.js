@@ -1512,17 +1512,47 @@ async function renderMapeo(force){
       <div class="page-title">🔗 Mapeo de SKU</div>
       <div class="page-sub">Publicaciones vivas (ML · Falabella · Shopify) que aún no están vinculadas —o están cruzadas— al SKU correcto del inventario BOUN. Asígnalas y el motor sincroniza su stock.</div>
     </div><div style="display:flex;gap:8px;align-items:center"><span id="mapeoApplyWrap"></span><button class="btn-acc" onclick="renderMapeo(true)">↻ Re-escanear</button></div></div>
+    <div id="mapeoEstado"></div>
     <div id="mapeoScanBox"></div>
     <div id="mapeoKpis" class="kpis"></div>
     <div id="mapeoBody"><div class="loading"><span class="spinner"></span> Auditando MercadoLibre, Falabella y Shopify…</div></div>`;
   loadMapeo(force===true);
 }
+let MAPEO_POLL=null;
 async function loadMapeo(force){
-  if(force) document.getElementById("mapeoBody").innerHTML=`<div class="loading"><span class="spinner"></span> Re-escaneando los canales…</div>`;
+  clearTimeout(MAPEO_POLL);
   try{
     const r=await api("/mapeo"+(force?"?force=1":""));
+    const gen0=r.generado;
     MAPEO=r; refreshMapeoBadge(); drawMapeoKpis(r); drawMapeo(); updateMapeoApplyBtn();
+    mapeoEstado(r);
+    // El escaneo corre en segundo plano: se consulta cada 15 s hasta que haya
+    // un snapshot nuevo (sin bloquear la vista).
+    if(r.actualizando){
+      const poll=async()=>{
+        if(!document.getElementById("mapeoBody")) return;
+        try{
+          const q=await api("/mapeo");
+          if(q.generado!==gen0 || !q.actualizando){
+            // conserva lo que ya resolviste en pantalla
+            MAPEO=q; refreshMapeoBadge(); drawMapeoKpis(q); drawMapeo(); mapeoEstado(q);
+            if(q.actualizando) MAPEO_POLL=setTimeout(poll,15000);
+            return;
+          }
+        }catch(e){}
+        MAPEO_POLL=setTimeout(poll,15000);
+      };
+      MAPEO_POLL=setTimeout(poll,15000);
+    }
   }catch(e){ document.getElementById("mapeoBody").innerHTML=`<div class="red">${esc(e.message)}</div>`; }
+}
+function mapeoEstado(r){
+  const box=document.getElementById("mapeoEstado"); if(!box) return;
+  let t="";
+  try{ t=r.generado?new Date(r.generado).toLocaleString("es-CO",{dateStyle:"short",timeStyle:"short"}):""; }catch(e){}
+  box.innerHTML = r.actualizando
+    ? `<div class="muted" style="font-size:12px;margin:6px 0"><span class="spinner"></span> Re-escaneando los canales en segundo plano (1–2 min). Mientras tanto ves el último resultado${t?` (${esc(t)})`:""}.</div>`
+    : (t?`<div class="muted" style="font-size:12px;margin:6px 0">Último escaneo: ${esc(t)}</div>`:"");
 }
 function drawMapeoKpis(r){
   // ── Panel de CONFIRMACIÓN DE COHERENCIA (segundo método: la reconciliación
