@@ -9545,7 +9545,7 @@ app.include_router(dropship.build_router(_current_user, _admin, _ml_request,
 
 # Render solo redespliega cuando cambia algo dentro de backend/ (rootDir). Al subir
 # cambios SOLO del frontend, actualiza esta marca para que el deploy se dispare.
-_FRONT_BUILD = "2026-12-17 Dropshipping: proveedores que venden en MercadoLibre (p. ej. davidfgiraldo)"
+_FRONT_BUILD = "2026-12-17 Dropshipping: tienda de De Rocha en MercadoLibre (davidfgiraldo) cuenta como De Rocha"
 _FRONT = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 
 

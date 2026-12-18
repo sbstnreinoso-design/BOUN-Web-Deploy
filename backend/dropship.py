@@ -211,8 +211,8 @@ def fuente_key(p: dict) -> str:
     p = p or {}
     if es_derocha(p):
         ref = (p.get("derocha_ref") or "").strip().lower()
-        return ("dr:" + ref) if ref else ""
-    if es_mlprov(p):
+        if ref:
+            return "dr:" + ref
         ref = (p.get("ml_ref") or "").strip().upper()
         return ("ml:" + ref) if ref else ""
     did = str(p.get("dropi_id") or "").strip()
@@ -568,29 +568,30 @@ _DR_RE2 = re.compile(r"(?:https?://)?(?:www\.)?derocha\.(com\.co|ecometri\.shop)
 
 
 def es_derocha(p: dict) -> bool:
-    return (p or {}).get("proveedor_tipo") == "derocha"
+    # "ml" = registros viejos de la tienda de De Rocha en MercadoLibre
+    return (p or {}).get("proveedor_tipo") in ("derocha", "ml")
 
 
 def es_mlprov(p: dict) -> bool:
-    """Proveedor que vende en MercadoLibre (otra tienda de ML, p. ej. davidfgiraldo)."""
-    return (p or {}).get("proveedor_tipo") == "ml"
+    """Producto de De Rocha tomado de su tienda en MercadoLibre (p. ej.
+    davidfgiraldo) en vez de derocha.com.co. Cuenta igual que De Rocha."""
+    p = p or {}
+    return es_derocha(p) and bool(p.get("ml_ref")) and not p.get("derocha_ref")
 
 
 def es_externo(p: dict) -> bool:
-    """Proveedores sin API de stock (De Rocha y vendedores de ML): el stock es
-    opcional y, mientras no se cargue, el motor no toca sus publicaciones."""
-    return es_derocha(p) or es_mlprov(p)
+    """Proveedores sin API de stock (De Rocha, también su tienda en ML): el stock
+    es opcional y, mientras no se cargue, el motor no toca sus publicaciones."""
+    return es_derocha(p)
 
 
 def tipo_prov(p: dict) -> str:
-    return "derocha" if es_derocha(p) else ("ml" if es_mlprov(p) else "dropi")
+    return "derocha" if es_derocha(p) else "dropi"
 
 
 def nombre_prov(p: dict, cfg: dict = None) -> str:
     if es_derocha(p):
         return "De Rocha"
-    if es_mlprov(p):
-        return (p or {}).get("proveedor_dropi") or "MercadoLibre"
     return (cfg or get_cfg())["proveedor"]
 
 
@@ -1296,7 +1297,8 @@ def resumen() -> dict:
     activos = [q for q in out_prods if q.get("estado") == "activo"]
     vigentes = [q for q in out_prods if q.get("estado") != "migrado"]
     pub_dr = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "derocha")
-    pub_ml = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "ml")
+    # de esas, las de productos tomados de la tienda de De Rocha en ML
+    pub_ml = sum(len(q.get("ml_items") or []) for q in vigentes if es_mlprov(q))
     pub_dp = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "dropi")
     # Lo que se le debe a cada proveedor (los pagos registrados son generales)
     etq_sku = {(q.get("sku") or "").upper(): nombre_prov(q, cfg) for q in out_prods}
@@ -1326,11 +1328,11 @@ def resumen() -> dict:
             "por_despachar": sum(1 for v in ventas if v.get("estado") == "por despachar"),
             "sin_stock": sum(1 for q in activos if q["publicable"] <= 0 and not q["sin_control"]),
             "sin_control": sum(1 for q in activos if q["sin_control"]),
-            "publicaciones": pub_dp + pub_dr + pub_ml,
+            "publicaciones": pub_dp + pub_dr,
             "pub_dropi": pub_dp, "pub_derocha": pub_dr, "pub_ml": pub_ml,
             "prod_dropi": sum(1 for q in vigentes if q["proveedor_tipo"] == "dropi"),
             "prod_derocha": sum(1 for q in vigentes if q["proveedor_tipo"] == "derocha"),
-            "prod_ml": sum(1 for q in vigentes if q["proveedor_tipo"] == "ml"),
+            "prod_ml": sum(1 for q in vigentes if es_mlprov(q)),
             "debe_por_proveedor": debe_prov,
         },
     }
@@ -1639,7 +1641,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         usan = [{"sku": p["sku"], "nombre": p.get("nombre") or ""} for p in prods
                 if es_mlprov(p) and (p.get("ml_ref") or "").upper() == res["ref"]
                 and p.get("estado") != "migrado"]
-        base = sku_desde_nombre(res["nombre"])
+        base = sku_desde_nombre(res["nombre"], derocha=True)
         res.update({"leido": True, "ya_existe": usan[0]["sku"] if usan else None,
                     "usan_link": usan,
                     "sku_sugerido": sku_libre(base, prods) if base else ""})
@@ -1677,8 +1679,10 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
 
     @r.post("/api/dropship/productos")
     def ds_crear(data: ProductoIn, user: dict = Depends(admin)):
-        dr = (data.proveedor_tipo or "") == "derocha"
-        mlp = (data.proveedor_tipo or "") == "ml"
+        mlp = (data.proveedor_tipo or "") == "ml" or (
+            (data.proveedor_tipo or "") == "derocha" and bool((data.link_ml or "").strip())
+            and not (data.link_derocha or "").strip())
+        dr = (data.proveedor_tipo or "") == "derocha" and not mlp
         dr_ref, dr_link = derocha_ref_from(data.link_derocha or "") if dr else ("", "")
         if dr and not dr_ref:
             raise HTTPException(400, "Falta un link válido de De Rocha (derocha.com.co).")
@@ -1687,7 +1691,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
             ml_info = mlprov_fetch(data.link_ml or "")
             if not ml_info.get("ok"):
                 raise HTTPException(400, ml_info.get("error") or "Falta el link de la publicación del proveedor en MercadoLibre.")
-        sku = limpiar_sku(data.sku, derocha=dr)
+        sku = limpiar_sku(data.sku, derocha=dr or mlp)
         prods = get_productos()
         if _find(prods, sku):
             raise HTTPException(400, "El SKU %s ya existe en dropshipping. Prueba con %s."
@@ -1707,10 +1711,12 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         if p["dropi_id"] and not p["link_dropi"]:
             p["link_dropi"] = "https://app.dropi.co/dashboard/product-details/%s/x" % p["dropi_id"]
         if mlp:
-            p.update({"proveedor_tipo": "ml", "ml_ref": ml_info["ref"],
-                      "link_ml": ml_info["link"], "ml_seller_id": ml_info.get("seller_id"),
-                      "dropi_id": None, "link_dropi": "",
-                      "proveedor_dropi": data.proveedor_dropi or ml_info.get("vendedor") or "MercadoLibre"})
+            # Es De Rocha (su tienda en ML): cuenta igual, solo cambia el link
+            p.update({"proveedor_tipo": "derocha", "derocha_ref": "", "link_derocha": "",
+                      "ml_ref": ml_info["ref"], "link_ml": ml_info["link"],
+                      "ml_seller_id": ml_info.get("seller_id"),
+                      "tienda_ml": ml_info.get("vendedor") or "",
+                      "dropi_id": None, "link_dropi": "", "proveedor_dropi": "De Rocha"})
         if dr or mlp:
             if dr:
                 p.update({"proveedor_tipo": "derocha", "derocha_ref": dr_ref,
@@ -1751,15 +1757,19 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                 {"fecha": _iso(), "antes": p.get("costo"), "despues": _int(d["costo"]),
                  "por": user.get("username", "")})
             p["costo"] = _int(d["costo"])
-        if es_mlprov(p):
+        if es_derocha(p):
+            if p.get("proveedor_tipo") == "ml":
+                p["proveedor_tipo"] = "derocha"
             d.pop("dropi_id", None)
             d.pop("link_dropi", None)
-            if d.get("link_ml"):
+            if d.get("link_ml") and not d.get("link_derocha"):
                 info = mlprov_fetch(d["link_ml"])
                 if not info.get("ok"):
                     raise HTTPException(400, info.get("error") or "Ese link no es de una publicación de MercadoLibre.")
                 p["ml_ref"], p["link_ml"] = info["ref"], info["link"]
                 p["ml_seller_id"] = info.get("seller_id")
+                p["tienda_ml"] = info.get("vendedor") or p.get("tienda_ml") or ""
+                p["derocha_ref"], p["link_derocha"] = "", ""
         if es_derocha(p):
             d.pop("dropi_id", None)
             d.pop("link_dropi", None)
@@ -1768,6 +1778,8 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                 if not ref:
                     raise HTTPException(400, "Ese link no es de un producto de De Rocha.")
                 p["derocha_ref"], p["link_derocha"] = ref, link
+                for k in ("ml_ref", "link_ml", "ml_seller_id", "tienda_ml"):
+                    p.pop(k, None)
         for k in ("nombre", "proveedor_dropi", "link_dropi", "notas"):
             if k in d and d[k] is not None:
                 p[k] = d[k]
