@@ -212,6 +212,9 @@ def fuente_key(p: dict) -> str:
     if es_derocha(p):
         ref = (p.get("derocha_ref") or "").strip().lower()
         return ("dr:" + ref) if ref else ""
+    if es_mlprov(p):
+        ref = (p.get("ml_ref") or "").strip().upper()
+        return ("ml:" + ref) if ref else ""
     did = str(p.get("dropi_id") or "").strip()
     return ("dp:" + did) if did else ""
 
@@ -310,8 +313,8 @@ def disp_for(codigo: str):
             cfg = get_cfg()
             m = {}
             for p in get_productos():
-                if es_derocha(p) and p.get("stock_proveedor") is None:
-                    continue   # De Rocha sin stock: el motor no toca sus publicaciones
+                if es_externo(p) and p.get("stock_proveedor") is None:
+                    continue   # De Rocha / ML sin stock: el motor no toca sus publicaciones
                 if p.get("estado") in ("activo", "pausado"):
                     m[(p.get("sku") or "").upper()] = publicable(p, cfg)
             _DISP_CACHE.update({"ts": now, "map": m})
@@ -352,7 +355,7 @@ def sin_control(codigo: str) -> bool:
         try:
             st = set()
             for p in get_productos():
-                if es_derocha(p) and p.get("stock_proveedor") is None:
+                if es_externo(p) and p.get("stock_proveedor") is None:
                     st.add((p.get("sku") or "").strip().upper())
             _SINCTRL_CACHE.update({"ts": now, "set": st})
         except Exception:
@@ -560,10 +563,35 @@ def ml_item_from(texto: str) -> str:
 
 _DR_RE = re.compile(r"(?:https?://)?(?:www\.)?derocha\.(com\.co|ecometri\.shop)"
                     r"/(\d+)/([a-z0-9][a-z0-9-]*?)-([0-9a-f]{6})/?(?:[?#].*)?$", re.I)
+_DR_RE2 = re.compile(r"(?:https?://)?(?:www\.)?derocha\.(com\.co|ecometri\.shop)"
+                     r"/(?:\d+/)?shop/([a-z0-9][a-z0-9-]*?)-(\d+)/?(?:[?#].*)?$", re.I)
 
 
 def es_derocha(p: dict) -> bool:
     return (p or {}).get("proveedor_tipo") == "derocha"
+
+
+def es_mlprov(p: dict) -> bool:
+    """Proveedor que vende en MercadoLibre (otra tienda de ML, p. ej. davidfgiraldo)."""
+    return (p or {}).get("proveedor_tipo") == "ml"
+
+
+def es_externo(p: dict) -> bool:
+    """Proveedores sin API de stock (De Rocha y vendedores de ML): el stock es
+    opcional y, mientras no se cargue, el motor no toca sus publicaciones."""
+    return es_derocha(p) or es_mlprov(p)
+
+
+def tipo_prov(p: dict) -> str:
+    return "derocha" if es_derocha(p) else ("ml" if es_mlprov(p) else "dropi")
+
+
+def nombre_prov(p: dict, cfg: dict = None) -> str:
+    if es_derocha(p):
+        return "De Rocha"
+    if es_mlprov(p):
+        return (p or {}).get("proveedor_dropi") or "MercadoLibre"
+    return (cfg or get_cfg())["proveedor"]
 
 
 def derocha_ref_from(texto: str):
@@ -571,10 +599,15 @@ def derocha_ref_from(texto: str):
     corto del final del link (…-b3fc31/). ("", "") si no es un link válido."""
     t = (texto or "").strip()
     m = _DR_RE.search(t)
-    if not m:
-        return "", ""
-    dom, tienda, slug, ref = m.group(1).lower(), m.group(2), m.group(3).lower(), m.group(4).lower()
-    return ref, "https://derocha.%s/%s/%s-%s/" % (dom, tienda, slug, ref)
+    if m:
+        dom, tienda, slug, ref = m.group(1).lower(), m.group(2), m.group(3).lower(), m.group(4).lower()
+        return ref, "https://derocha.%s/%s/%s-%s/" % (dom, tienda, slug, ref)
+    # Tienda nueva (dic-2026, Odoo): https://derocha.com.co/shop/<slug>-<id>
+    m = _DR_RE2.search(t)
+    if m:
+        dom, slug, pid = m.group(1).lower(), m.group(2).lower(), m.group(3)
+        return pid, "https://derocha.%s/shop/%s-%s" % (dom, slug, pid)
+    return "", ""
 
 
 def es_link_derocha(texto: str) -> bool:
@@ -614,10 +647,67 @@ def derocha_fetch(link: str) -> dict:
         m = re.search(r"COP\s*\$?\s*([\d]{1,3}(?:[.,]\d{3})+)", h)
         if m:
             precio = _int(re.sub(r"[.,]", "", m.group(1)), 0) or None
+    if not precio:
+        # Tienda nueva (Odoo): itemprop price o "oe_currency_value">40.000,00
+        m = (re.search(r'itemprop=["\']price["\'][^>]*content=["\']([\d.]+)', h, re.I)
+             or re.search(r'content=["\']([\d.]+)["\'][^>]*itemprop=["\']price', h, re.I))
+        if m:
+            try:
+                precio = int(float(m.group(1))) or None
+            except Exception:
+                precio = None
+    if not precio:
+        m = re.search(r'oe_currency_value["\']?>\s*([\d]{1,3}(?:\.\d{3})+)(?:,\d{2})?', h)
+        if m:
+            precio = _int(m.group(1).replace(".", ""), 0) or None
     if not nombre:
         return {"ok": False, "error": "la página no trae el nombre del producto"}
     return {"ok": True, "nombre": nombre[:120], "precio": precio,
             "foto": meta("og:image")}
+
+
+# ── Vendedores de MercadoLibre como proveedor (tercer tipo) ─────────────────
+# P. ej. la tienda davidfgiraldo: el producto se registra con el link de SU
+# publicación en ML. Igual que De Rocha, el stock es opcional (sin cargarlo el
+# motor no toca nuestras publicaciones).
+
+def es_link_ml(texto: str) -> bool:
+    return bool(re.search(r"mercadoli[bv]re\.com|MCO-?\d{6,}", texto or "", re.I))
+
+
+def mlprov_fetch(texto: str) -> dict:
+    """Link de una publicación de otro vendedor en ML → datos del producto.
+    Acepta articulo.mercadolibre.com.co/MCO-…, links de catálogo con wid=/item_id
+    y, si es un /p/MCO… sin wid, toma la publicación ganadora del catálogo."""
+    t = (texto or "").strip()
+    if re.search(r"/pagina/|listado\.mercadoli", t, re.I) and not re.search(r"MCO-?\d{6,}", t, re.I):
+        return {"ok": False, "error": "Ese es el link de la tienda. Abre el producto y pega el link de ESA publicación."}
+    iid = ml_item_from(t)
+    if not iid:
+        return {"ok": False, "error": "No encontré el código MCO en ese link de MercadoLibre."}
+    it = _ml("/items/%s" % iid, "boun") or _ml("/items/%s" % iid, "kat") or {}
+    catalogo = False
+    if not it.get("id"):
+        m = re.search(r"/P/(MCO\d{6,})", t.upper())
+        if m:
+            prod = _ml("/products/%s" % m.group(1), "boun") or {}
+            win = (prod.get("buy_box_winner") or {}).get("item_id")
+            if win:
+                it = _ml("/items/%s" % win, "boun") or {}
+                catalogo = True
+    if not it.get("id"):
+        return {"ok": False, "ref": iid, "error": "MercadoLibre no devolvió la publicación %s" % iid}
+    seller = it.get("seller_id")
+    nick = ""
+    if seller:
+        nick = ((_ml("/users/%s" % seller, "boun") or {}).get("nickname") or "").strip()
+    ref = it["id"].upper()
+    return {"ok": True, "ref": ref,
+            "link": "https://articulo.mercadolibre.com.co/%s" % ref.replace("MCO", "MCO-", 1),
+            "nombre": (it.get("title") or "")[:120], "precio": _int(it.get("price"), 0) or None,
+            "foto": (it.get("thumbnail") or "").replace("http://", "https://"),
+            "vendedor": nick, "seller_id": seller, "stock_ml": it.get("available_quantity"),
+            "estado": it.get("status"), "catalogo_ganador": catalogo}
 
 
 _DROPI_COMBO = {}   # combinación base/cabecera/ruta que ya funcionó
@@ -798,7 +888,7 @@ def sync_stock() -> dict:
             k = str(p["dropi_id"]).strip()
             # todos los productos (vigentes) que usan ese mismo link de Dropi
             for q in actuales:
-                if q.get("estado") != "migrado" and not es_derocha(q) and \
+                if q.get("estado") != "migrado" and not es_externo(q) and \
                         str(q.get("dropi_id") or "").strip() == k:
                     for c in campos:
                         if c in p:
@@ -1094,7 +1184,7 @@ def ensure_inventory(p: dict) -> dict:
     """Crea (si falta) el producto DS-… en inventory_products y vincula sus
     publicaciones para que el motor de stock y el Mapeo lo reconozcan."""
     from urllib.parse import quote
-    if es_derocha(p) and p.get("stock_proveedor") is None:
+    if es_externo(p) and p.get("stock_proveedor") is None:
         # Sin stock cargado no entra al motor (si entrara, publicaría 0 y
         # pausaría las publicaciones). Se maneja a mano en ML hasta cargar stock.
         return {"ok": True, "omitido": "De Rocha sin stock: fuera del motor"}
@@ -1113,8 +1203,7 @@ def ensure_inventory(p: dict) -> dict:
         pid = r.get("id")
         if pid:
             db.inv_update_product(pid, {"owner": "dropshipping",
-                                        "notes": "Dropshipping · %s" % (
-                                            "De Rocha" if es_derocha(p) else get_cfg()["proveedor"])})
+                                        "notes": "Dropshipping · %s" % nombre_prov(p)})
     links = 0
     for it in p.get("ml_items") or []:
         iid = (it.get("item_id") or "").strip().upper()
@@ -1184,8 +1273,8 @@ def resumen() -> dict:
         ok_r = reclamos == 0
         q = dict(p)
         q.update({
-            "proveedor_tipo": "derocha" if es_derocha(p) else "dropi",
-            "sin_control": es_derocha(p) and p.get("stock_proveedor") is None,
+            "proveedor_tipo": tipo_prov(p),
+            "sin_control": es_externo(p) and p.get("stock_proveedor") is None,
             "publicable": publicable(p, cfg),
             "colchon_efectivo": (p.get("colchon_pct") if p.get("colchon_pct") not in (None, "")
                                  else cfg["colchon_pct"]),
@@ -1207,7 +1296,14 @@ def resumen() -> dict:
     activos = [q for q in out_prods if q.get("estado") == "activo"]
     vigentes = [q for q in out_prods if q.get("estado") != "migrado"]
     pub_dr = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "derocha")
-    pub_dp = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] != "derocha")
+    pub_ml = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "ml")
+    pub_dp = sum(len(q.get("ml_items") or []) for q in vigentes if q["proveedor_tipo"] == "dropi")
+    # Lo que se le debe a cada proveedor (los pagos registrados son generales)
+    etq_sku = {(q.get("sku") or "").upper(): nombre_prov(q, cfg) for q in out_prods}
+    debe_prov = {}
+    for v in ventas:
+        etq = etq_sku.get((v.get("sku") or "").upper(), cfg["proveedor"])
+        debe_prov[etq] = debe_prov.get(etq, 0) + _int(v.get("debe"))
     v30 = [v for v in ventas if v["cuenta"] and (_parse_fecha(v.get("fecha")) or hace30) >= hace30]
     return {
         "cfg": cfg, "tarifas": tarifas,
@@ -1230,10 +1326,12 @@ def resumen() -> dict:
             "por_despachar": sum(1 for v in ventas if v.get("estado") == "por despachar"),
             "sin_stock": sum(1 for q in activos if q["publicable"] <= 0 and not q["sin_control"]),
             "sin_control": sum(1 for q in activos if q["sin_control"]),
-            "publicaciones": pub_dp + pub_dr,
-            "pub_dropi": pub_dp, "pub_derocha": pub_dr,
-            "prod_dropi": sum(1 for q in vigentes if q["proveedor_tipo"] != "derocha"),
+            "publicaciones": pub_dp + pub_dr + pub_ml,
+            "pub_dropi": pub_dp, "pub_derocha": pub_dr, "pub_ml": pub_ml,
+            "prod_dropi": sum(1 for q in vigentes if q["proveedor_tipo"] == "dropi"),
             "prod_derocha": sum(1 for q in vigentes if q["proveedor_tipo"] == "derocha"),
+            "prod_ml": sum(1 for q in vigentes if q["proveedor_tipo"] == "ml"),
+            "debe_por_proveedor": debe_prov,
         },
     }
 
@@ -1375,8 +1473,9 @@ class ProductoIn(BaseModel):
     colchon_pct: Optional[float] = None
     ml_items: List[MlItemIn] = []
     notas: Optional[str] = ""
-    proveedor_tipo: Optional[str] = "dropi"     # "dropi" | "derocha"
+    proveedor_tipo: Optional[str] = "dropi"     # "dropi" | "derocha" | "ml"
     link_derocha: Optional[str] = ""
+    link_ml: Optional[str] = ""                 # publicación del proveedor en ML
     stock_inicial: Optional[int] = None         # opcional (De Rocha no muestra stock)
 
 
@@ -1393,6 +1492,7 @@ class ProductoPatch(BaseModel):
     estado: Optional[str] = None
     reclamos_calidad: Optional[int] = None
     link_derocha: Optional[str] = None
+    link_ml: Optional[str] = None
     aplicar_costo_ventas: Optional[bool] = None   # pasar el costo nuevo a las ventas ya registradas
     costo_full: Optional[float] = None            # costo de compra del inventario propio enviado a Full
     sku: Optional[str] = None                     # SKU nuevo (renombrar)
@@ -1513,7 +1613,7 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         ref, link = derocha_ref_from(str(data.get("link") or ""))
         if not ref:
             raise HTTPException(400, "No reconocí ese link de De Rocha. Debe verse como "
-                                     "https://derocha.com.co/573132080895/nombre-del-producto-b3fc31/")
+                                     "https://derocha.com.co/shop/nombre-del-producto-1234")
         prods = get_productos()
         usan = [{"sku": p["sku"], "nombre": p.get("nombre") or ""} for p in prods
                 if es_derocha(p) and (p.get("derocha_ref") or "") == ref
@@ -1529,6 +1629,21 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                     "foto": res.get("foto") or "",
                     "sku_sugerido": sku_libre(base, prods) if base else ""})
         return out
+
+    @r.post("/api/dropship/leer-ml-proveedor")
+    def ds_leer_mlprov(data: dict, user: dict = Depends(admin)):
+        res = mlprov_fetch(str(data.get("link") or ""))
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("error") or "No se pudo leer la publicación.")
+        prods = get_productos()
+        usan = [{"sku": p["sku"], "nombre": p.get("nombre") or ""} for p in prods
+                if es_mlprov(p) and (p.get("ml_ref") or "").upper() == res["ref"]
+                and p.get("estado") != "migrado"]
+        base = sku_desde_nombre(res["nombre"])
+        res.update({"leido": True, "ya_existe": usan[0]["sku"] if usan else None,
+                    "usan_link": usan,
+                    "sku_sugerido": sku_libre(base, prods) if base else ""})
+        return res
 
     @r.post("/api/dropship/leer-ml")
     def ds_leer_ml(data: dict, user: dict = Depends(admin)):
@@ -1563,9 +1678,15 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
     @r.post("/api/dropship/productos")
     def ds_crear(data: ProductoIn, user: dict = Depends(admin)):
         dr = (data.proveedor_tipo or "") == "derocha"
+        mlp = (data.proveedor_tipo or "") == "ml"
         dr_ref, dr_link = derocha_ref_from(data.link_derocha or "") if dr else ("", "")
         if dr and not dr_ref:
             raise HTTPException(400, "Falta un link válido de De Rocha (derocha.com.co).")
+        ml_info = {}
+        if mlp:
+            ml_info = mlprov_fetch(data.link_ml or "")
+            if not ml_info.get("ok"):
+                raise HTTPException(400, ml_info.get("error") or "Falta el link de la publicación del proveedor en MercadoLibre.")
         sku = limpiar_sku(data.sku, derocha=dr)
         prods = get_productos()
         if _find(prods, sku):
@@ -1585,10 +1706,16 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
              "costos_hist": []}
         if p["dropi_id"] and not p["link_dropi"]:
             p["link_dropi"] = "https://app.dropi.co/dashboard/product-details/%s/x" % p["dropi_id"]
-        if dr:
-            p.update({"proveedor_tipo": "derocha", "derocha_ref": dr_ref,
-                      "link_derocha": dr_link, "dropi_id": None, "link_dropi": "",
-                      "proveedor_dropi": data.proveedor_dropi or "De Rocha"})
+        if mlp:
+            p.update({"proveedor_tipo": "ml", "ml_ref": ml_info["ref"],
+                      "link_ml": ml_info["link"], "ml_seller_id": ml_info.get("seller_id"),
+                      "dropi_id": None, "link_dropi": "",
+                      "proveedor_dropi": data.proveedor_dropi or ml_info.get("vendedor") or "MercadoLibre"})
+        if dr or mlp:
+            if dr:
+                p.update({"proveedor_tipo": "derocha", "derocha_ref": dr_ref,
+                          "link_derocha": dr_link, "dropi_id": None, "link_dropi": "",
+                          "proveedor_dropi": data.proveedor_dropi or "De Rocha"})
             if data.stock_inicial is not None and str(data.stock_inicial) != "":
                 p.update({"stock_proveedor": max(0, int(data.stock_inicial)),
                           "stock_ts": _iso(), "stock_fuente": "manual",
@@ -1624,6 +1751,15 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
                 {"fecha": _iso(), "antes": p.get("costo"), "despues": _int(d["costo"]),
                  "por": user.get("username", "")})
             p["costo"] = _int(d["costo"])
+        if es_mlprov(p):
+            d.pop("dropi_id", None)
+            d.pop("link_dropi", None)
+            if d.get("link_ml"):
+                info = mlprov_fetch(d["link_ml"])
+                if not info.get("ok"):
+                    raise HTTPException(400, info.get("error") or "Ese link no es de una publicación de MercadoLibre.")
+                p["ml_ref"], p["link_ml"] = info["ref"], info["link"]
+                p["ml_seller_id"] = info.get("seller_id")
         if es_derocha(p):
             d.pop("dropi_id", None)
             d.pop("link_dropi", None)
@@ -1716,9 +1852,9 @@ def build_router(current_user, admin, ml_request, propagate) -> APIRouter:
         _copiar_stock(p, grupo)          # mismo stock para todos los que usan el link
         _save_productos(prods)
         for q in [p] + grupo:
-            if es_derocha(q) and q.get("estado") != "migrado":
+            if es_externo(q) and q.get("estado") != "migrado":
                 try:
-                    ensure_inventory(q)   # primer stock de De Rocha: entra al motor
+                    ensure_inventory(q)   # primer stock de De Rocha / ML: entra al motor
                 except Exception:
                     pass
         _propagar_cambios([p["sku"]] + [q["sku"] for q in grupo])

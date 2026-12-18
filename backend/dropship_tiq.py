@@ -321,6 +321,11 @@ def conciliar(ventas_calc=None):
     alias = ds._get(K_ALIAS, {}) or {}
     if ventas_calc is None:
         ventas_calc = [ds.calc_venta(v) for v in (ds._get(ds.K_VENTAS, {}) or {}).values()]
+    # Las ventas de productos de vendedores de ML (otro proveedor) no son de
+    # De Rocha: no entran al cruce con sus tiquetes.
+    otros = {(p.get("sku") or "").upper() for p in prods if ds.es_mlprov(p)}
+    if otros:
+        ventas_calc = [v for v in ventas_calc if (v.get("sku") or "").upper() not in otros]
     vmap = {v["key"]: v for v in ventas_calc}
     cut = corte()
     tiqs = sorted(get_tiquetes(), key=lambda t: (t.get("fecha") or "", t.get("numero") or ""))
