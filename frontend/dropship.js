@@ -457,7 +457,7 @@ async function dsLeerMLProv(el) {
     box.innerHTML = aviso + `<div class="ds-alert blue" style="margin-top:8px"><span class="ic">✅</span>
       ${r.foto ? `<img src="${esc(r.foto)}" style="width:42px;height:42px;object-fit:cover;border-radius:8px;flex:none">` : ""}<div>
       <b>${esc(r.nombre)}</b><br>
-      <span class="ds-meta">De Rocha · tienda ML <b>${esc(r.vendedor || "—")}</b> · ${esc(r.ref)} · Precio: <b>${r.precio ? cop(r.precio) : "—"}</b> · Stock en su publicación: <b>${r.stock_ml != null ? dsN(r.stock_ml) : "—"}</b>${r.estado && r.estado !== "active" ? ` · <span class="amber">${esc(r.estado)}</span>` : ""}${r.catalogo_ganador ? ` · <span class="amber">tomé la publicación ganadora del catálogo: revisa que sea de este vendedor</span>` : ""}</span></div></div>`;
+      <span class="ds-meta">De Rocha · tienda ML <b>${esc(r.vendedor || "—")}</b> · ${esc(r.ref)} · Precio: <b>${r.precio ? cop(r.precio) : "—"}</b> · Stock en su publicación: <b>${r.stock_ml != null ? dsN(r.stock_ml) : "—"}</b>${r.estado && r.estado !== "active" ? ` · <span class="amber">${esc(r.estado)}</span>` : ""}${r.catalogo_ganador ? ` · <span class="amber">tomé la publicación ganadora del catálogo: revisa que sea de este vendedor</span>` : ""}</span>${r.parcial ? `<br><span class="amber">MercadoLibre no dejó leer todos los datos: revisa el nombre y escribe el costo. El producto se guarda igual.</span>` : ""}</div></div>`;
   } catch (e) { box.innerHTML = `<div class="ds-alert red" style="margin-top:8px"><span class="ic">⚠️</span><div>${esc(e.message)}</div></div>`; }
 }
 

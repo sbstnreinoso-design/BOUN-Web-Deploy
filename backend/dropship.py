@@ -676,39 +676,117 @@ def es_link_ml(texto: str) -> bool:
     return bool(re.search(r"mercadoli[bv]re\.com|MCO-?\d{6,}", texto or "", re.I))
 
 
+def _ml_try(path, accts=("boun", "kat"), log=None):
+    """GET a la API de ML probando las cuentas; anota el resultado en log."""
+    fn = _HOOKS.get("ml_request")
+    for acct in accts:
+        if not fn:
+            break
+        try:
+            r = fn("GET", path, acct=acct)
+        except Exception as e:
+            if log is not None:
+                log.append("%s %s: %s" % (acct, path, str(e)[:60]))
+            continue
+        st = getattr(r, "status_code", None)
+        if log is not None:
+            log.append("%s %s: %s" % (acct, path, st))
+        if r is not None and st == 200:
+            try:
+                return r.json()
+            except Exception:
+                pass
+    return None
+
+
+def _nombre_slug(t: str) -> str:
+    """Nombre legible sacado del link (…/eliminador-sarro-manchas-banos/p/MCO…)."""
+    m = re.search(r"mercadoli[bv]re\.com\.co/(?:MCO-\d+-)?([a-z0-9-]{6,})(?:/p/|_JM|/)", t or "", re.I)
+    if not m:
+        return ""
+    w = m.group(1).replace("-", " ").strip()
+    return (w[:1].upper() + w[1:])[:120]
+
+
 def mlprov_fetch(texto: str) -> dict:
-    """Link de una publicación de otro vendedor en ML → datos del producto.
-    Acepta articulo.mercadolibre.com.co/MCO-…, links de catálogo con wid=/item_id
-    y, si es un /p/MCO… sin wid, toma la publicación ganadora del catálogo."""
+    """Link de una publicación de la tienda de De Rocha en ML → datos del producto.
+    Acepta, en este orden de intento:
+      1. articulo.mercadolibre.com.co/MCO-… (publicación normal)
+      2. links de catálogo /p/MCO…?pdp_filters=seller_id:… (como los de la tienda):
+         busca la publicación de ESE vendedor dentro del catálogo
+      3. si ML no deja leer la publicación, usa la ficha del catálogo o, como último
+         recurso, el nombre del link: el producto se registra igual."""
     t = (texto or "").strip()
     if re.search(r"/pagina/|listado\.mercadoli", t, re.I) and not re.search(r"MCO-?\d{6,}", t, re.I):
         return {"ok": False, "error": "Ese es el link de la tienda. Abre el producto y pega el link de ESA publicación."}
+    T = t.upper()
+    log = []
+    pid_m = re.search(r"/P/(MCO\d{6,})", T)
+    pid = pid_m.group(1) if pid_m else ""
+    sel_m = re.search(r"SELLER_ID(?:%3A|:|=)(\d{4,})", T)
+    sid = sel_m.group(1) if sel_m else ""
     iid = ml_item_from(t)
-    if not iid:
-        return {"ok": False, "error": "No encontré el código MCO en ese link de MercadoLibre."}
-    it = _ml("/items/%s" % iid, "boun") or _ml("/items/%s" % iid, "kat") or {}
-    catalogo = False
-    if not it.get("id"):
-        m = re.search(r"/P/(MCO\d{6,})", t.upper())
-        if m:
-            prod = _ml("/products/%s" % m.group(1), "boun") or {}
-            win = (prod.get("buy_box_winner") or {}).get("item_id")
-            if win:
-                it = _ml("/items/%s" % win, "boun") or {}
-                catalogo = True
-    if not it.get("id"):
-        return {"ok": False, "ref": iid, "error": "MercadoLibre no devolvió la publicación %s" % iid}
-    seller = it.get("seller_id")
+    if iid == pid:
+        iid = ""          # en un /p/ el MCO es del catálogo, no de la publicación
+    it, catalogo, prod = {}, False, {}
+    # 1) publicación directa
+    if iid:
+        it = _ml_try("/items/%s" % iid, log=log) or {}
+    # 2) catálogo: la publicación del vendedor del filtro (o la ganadora)
+    if not it.get("id") and pid:
+        for q in (("/products/%s/items?seller_id=%s" % (pid, sid)) if sid else None,
+                  "/products/%s/items" % pid):
+            if not q:
+                continue
+            res = (_ml_try(q, log=log) or {}).get("results") or []
+            if sid:
+                res = [x for x in res if str(x.get("seller_id")) == sid] or res
+            if res:
+                win = res[0]
+                it = _ml_try("/items/%s" % win.get("item_id"), log=log) or {}
+                if not it.get("id"):
+                    it = {"id": win.get("item_id"), "price": win.get("price"),
+                          "seller_id": win.get("seller_id"),
+                          "available_quantity": win.get("available_quantity")}
+                break
+        if not it.get("id") or not it.get("title"):
+            prod = _ml_try("/products/%s" % pid, log=log) or {}
+            if not it.get("id"):
+                win = (prod.get("buy_box_winner") or {})
+                if win.get("item_id") and (not sid or str(win.get("seller_id")) == sid):
+                    it = _ml_try("/items/%s" % win["item_id"], log=log) or \
+                        {"id": win["item_id"], "price": win.get("price"),
+                         "seller_id": win.get("seller_id")}
+                    catalogo = not sid
+    # 3) último recurso: se registra con lo que haya
+    ref = (it.get("id") or iid or pid or "").upper()
+    if not ref:
+        return {"ok": False, "error": "No encontré el código MCO en ese link de MercadoLibre.", "intentos": log}
+    nombre = (it.get("title") or prod.get("name") or _nombre_slug(t) or "")[:120]
+    foto = (it.get("thumbnail") or "")
+    if not foto:
+        pics = prod.get("pictures") or []
+        foto = (pics[0].get("url") if pics else "") or ""
+    bbw = prod.get("buy_box_winner") or {}
+    precio = _int(it.get("price"), 0) or (
+        _int(bbw.get("price"), 0) if (not sid or str(bbw.get("seller_id")) == sid) else 0) or None
+    seller = it.get("seller_id") or (int(sid) if sid else None)
     nick = ""
     if seller:
-        nick = ((_ml("/users/%s" % seller, "boun") or {}).get("nickname") or "").strip()
-    ref = it["id"].upper()
-    return {"ok": True, "ref": ref,
-            "link": "https://articulo.mercadolibre.com.co/%s" % ref.replace("MCO", "MCO-", 1),
-            "nombre": (it.get("title") or "")[:120], "precio": _int(it.get("price"), 0) or None,
-            "foto": (it.get("thumbnail") or "").replace("http://", "https://"),
-            "vendedor": nick, "seller_id": seller, "stock_ml": it.get("available_quantity"),
-            "estado": it.get("status"), "catalogo_ganador": catalogo}
+        nick = ((_ml_try("/users/%s" % seller, log=log) or {}).get("nickname") or "").strip()
+    if ref.startswith("MCO") and it.get("id"):
+        link = "https://articulo.mercadolibre.com.co/%s" % ref.replace("MCO", "MCO-", 1)
+    elif pid:
+        link = "https://www.mercadolibre.com.co/p/%s" % pid + \
+            ("?pdp_filters=seller_id%%3A%s" % sid if sid else "")
+    else:
+        link = "https://articulo.mercadolibre.com.co/%s" % ref.replace("MCO", "MCO-", 1)
+    return {"ok": True, "ref": ref, "link": link, "nombre": nombre, "precio": precio,
+            "foto": foto.replace("http://", "https://"),
+            "vendedor": nick or ("davidfgiraldo" if sid == "467990121" else ""),
+            "seller_id": seller, "stock_ml": it.get("available_quantity"),
+            "estado": it.get("status"), "catalogo_ganador": catalogo,
+            "parcial": not bool(it.get("title")), "intentos": log[-8:]}
 
 
 _DROPI_COMBO = {}   # combinación base/cabecera/ruta que ya funcionó
