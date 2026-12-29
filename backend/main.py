@@ -3150,14 +3150,14 @@ def _descontar_una(canal, order_id, p, cantidad, es_full, es_flex=False):
     del motor: Full / Flex Medellín / regla ML-Bogotá / ambas→pendiente /
     una→auto / sin stock).
     Devuelve (asignado, bog, yop) con las bodegas ya actualizadas en memoria.
-    Flex (es_flex): la venta salió por Mercado Envíos Flex → se despacha desde la
-    bodega Flex Medellín (qty_flex_med), aparte del motor Bogotá/Yopal. Si Flex
-    Medellín no tiene stock, la venta queda PENDIENTE (no cae a Bogotá)."""
+    Flex (es_flex): la venta salió por Mercado Envíos Flex → SIEMPRE la despacha
+    la bodega de Bogotá (regla de Sebastián, 29-dic-2026). Sin unidades en
+    Bogotá queda PENDIENTE; nunca sale de Yopal. Los DS (De Rocha) no llegan
+    aquí: los despacha el proveedor (ver _process_sale)."""
     pid = p["id"]
     codigo = p.get("code")
     bog = int(p.get("qty_bogota") or 0)
     yop = int(p.get("qty_yopal") or 0)
-    med = int(p.get("qty_flex_med") or 0)
     mov = db._sb_post("movimiento_stock", {
         "codigo_boun": codigo, "delta": -cantidad,
         "motivo": "venta_%s%s" % (canal, "_full" if es_full else
@@ -3171,20 +3171,19 @@ def _descontar_una(canal, order_id, p, cantidad, es_full, es_flex=False):
         db._sb_post("cola_bodega", cola)
         asignado = "full"
     elif es_flex is True:
-        # Flex → despacha desde Flex Medellín. Solo si hay stock suficiente;
-        # si no, PENDIENTE (el humano decide; no se toca Bogotá/Yopal).
-        if med >= cantidad:
-            med = max(0, med - cantidad)
+        # Flex → siempre Bogotá; si no hay, PENDIENTE (el humano decide).
+        if bog > 0:
+            bog = max(0, bog - cantidad)
             db._sb_patch("inventory_products", "id=eq.%d" % pid,
-                         {"qty_flex_med": med})
+                         {"qty_bogota": bog})
             db._sb_post("movimiento_stock", {
                 "codigo_boun": codigo, "delta": -cantidad,
-                "motivo": "asignacion_bodega_flex_med", "canal": canal,
+                "motivo": "asignacion_bodega_bogota_flex", "canal": canal,
                 "order_id": str(order_id)})
-            cola.update({"estado": "confirmado", "bodega_asignada": "flex_med",
+            cola.update({"estado": "confirmado", "bodega_asignada": "bogota",
                          "auto": True})
             db._sb_post("cola_bodega", cola)
-            asignado = "flex_med(auto)"
+            asignado = "bogota(auto-flex)"
         else:
             cola.update({"estado": "pendiente"})
             db._sb_post("cola_bodega", cola)
@@ -3246,9 +3245,9 @@ def _combo_vender(canal, order_id, codigo, cantidad, es_full, es_flex=False):
     combo solo se arma si todos sus componentes están juntos). Decide cuántos
     salen de Bogotá y cuántos de Yopal; descuenta y propaga cada componente y el
     propio combo (= armables totales).
-    Flex (es_flex): el combo salió por Flex → sus componentes se descuentan de
-    Flex Medellín (qty_flex_med). Si no alcanza, el faltante queda sin descontar
-    (sobreventa reportada), no se toca Bogotá/Yopal."""
+    Flex (es_flex): el combo salió por Flex → sus componentes se descuentan
+    SIEMPRE de Bogotá. Si no alcanza, el faltante queda sin descontar
+    (sobreventa reportada); no se toca Yopal."""
     comps = _combo_components(codigo) or []
     items = []
     for comp in comps:
@@ -3259,19 +3258,8 @@ def _combo_vender(canal, order_id, codigo, cantidad, es_full, es_flex=False):
         items.append({"codigo": ccod, "cant": cq,
                       "row": (rows[0] if rows else None)})
     # ── Decidir de qué bodega(s) sale el combo (componentes de la MISMA) ──────
-    plan_bog = plan_yop = plan_med = 0
-    if es_full is not True and es_flex is True:
-        # Flex → todo desde Flex Medellín (lo que alcance).
-        def _cap_med():
-            best = None
-            for it in items:
-                if not it["row"]:
-                    return 0
-                mk = int(it["row"].get("qty_flex_med") or 0) // it["cant"]
-                best = mk if best is None else min(best, mk)
-            return max(0, best or 0)
-        plan_med = min(cantidad, _cap_med())
-    elif es_full is not True:
+    plan_bog = plan_yop = 0
+    if es_full is not True:
         def _cap(wh):
             best = None
             for it in items:
@@ -3281,8 +3269,10 @@ def _combo_vender(canal, order_id, codigo, cantidad, es_full, es_flex=False):
                 best = mk if best is None else min(best, mk)
             return max(0, best or 0)
         cap_bog = _cap("qty_bogota")
-        cap_yop = 0 if (canal in ("mercadolibre", "ml", "ml_kat")
-                        and _ml_solo_bogota()) else _cap("qty_yopal")
+        # Flex sale siempre de Bogotá, nunca de Yopal.
+        cap_yop = 0 if (es_flex is True
+                        or (canal in ("mercadolibre", "ml", "ml_kat")
+                            and _ml_solo_bogota())) else _cap("qty_yopal")
         if cap_bog >= cantidad:           # cabe todo en Bogotá
             plan_bog = cantidad
         elif cap_yop >= cantidad:         # cabe todo en Yopal
@@ -3290,7 +3280,7 @@ def _combo_vender(canal, order_id, codigo, cantidad, es_full, es_flex=False):
         else:                             # ninguna sola alcanza → divide lo posible
             plan_bog = min(cantidad, cap_bog)
             plan_yop = min(cantidad - plan_bog, cap_yop)
-    faltante = cantidad - (plan_bog + plan_yop + plan_med)  # >0 = sobreventa (no había stock junto)
+    faltante = cantidad - (plan_bog + plan_yop)  # >0 = sobreventa (no había stock junto)
     # ── Descontar cada componente de la(s) bodega(s) decidida(s) ─────────────
     res_comp = []
     for it in items:
@@ -3306,22 +3296,6 @@ def _combo_vender(canal, order_id, codigo, cantidad, es_full, es_flex=False):
             "order_id": str(order_id)})
         if es_full is True:
             res_comp.append({"componente": ccod, "cantidad": ccant, "bodega": "full"})
-            continue
-        if es_flex is True:
-            # Flex → descuenta de Flex Medellín; no toca Bogotá/Yopal ni el
-            # disponible central de los canales.
-            nm = int(row.get("qty_flex_med") or 0)
-            from_med = plan_med * cq
-            if from_med:
-                nm = max(0, nm - from_med)
-                db._sb_patch("inventory_products", "id=eq.%d" % pid,
-                             {"qty_flex_med": nm})
-                db._sb_post("movimiento_stock", {
-                    "codigo_boun": ccod, "delta": -from_med,
-                    "motivo": "asignacion_bodega_flex_med_combo", "canal": canal,
-                    "order_id": str(order_id)})
-            res_comp.append({"componente": ccod, "cantidad": ccant,
-                             "flex_med": from_med})
             continue
         nb = int(row.get("qty_bogota") or 0); ny = int(row.get("qty_yopal") or 0)
         from_bog = plan_bog * cq; from_yop = plan_yop * cq
@@ -3352,7 +3326,6 @@ def _combo_vender(canal, order_id, codigo, cantidad, es_full, es_flex=False):
     return {"codigo": codigo, "combo": True, "cantidad": cantidad,
             "componentes": res_comp, "disponible_combo": combo_disp,
             "reparto_bodega": {"bogota": plan_bog, "yopal": plan_yop,
-                               "flex_med": plan_med,
                                "faltante": max(0, faltante)},
             "plan": plan, "aplicado": aplicado}
 
@@ -3381,7 +3354,7 @@ def _process_sale(canal: str, order_id: str, items: list,
         # items: (codigo, cantidad), (codigo, cantidad, es_full) o
         # (codigo, cantidad, es_full, es_flex). es_full=True cuando el envío
         # salió de Full (ML logistic_type=fulfillment); es_flex=True cuando salió
-        # por Mercado Envíos Flex (logistic_type=self_service) → Flex Medellín.
+        # por Mercado Envíos Flex (logistic_type=self_service) → Bogotá.
         # None/False = desconocido → se decide por stock de bodega.
         codigo, cantidad = raw[0], int(raw[1])
         es_full = raw[2] if len(raw) >= 3 else None
@@ -3498,19 +3471,34 @@ def _ml_order_logistic(order: dict, acct: str = "boun") -> str:
         return lt
     sid = sh.get("id")
     if sid:
-        try:
-            r = _ml_request("GET", "/shipments/%s" % sid, acct=acct)
-            if r is not None and r.status_code == 200:
-                return (r.json() or {}).get("logistic_type") or ""
-        except Exception:
-            pass
+        for intento in range(2):     # un fallo pasajero no debe perder el dato
+            try:
+                r = _ml_request("GET", "/shipments/%s" % sid, acct=acct)
+                if r is not None and r.status_code == 200:
+                    lt = (r.json() or {}).get("logistic_type") or ""
+                    if lt:
+                        return lt
+            except Exception:
+                pass
+            if intento == 0:
+                time.sleep(2)
     return ""
 
 
 def _ml_order_flags(order: dict):
-    """(es_full, es_flex) según el logistic_type real del envío de la orden."""
+    """(es_full, es_flex) según el logistic_type real del envío de la orden.
+    es_full es None cuando ML no informa el envío (decide la publicación)."""
     lt = _ml_order_logistic(order)
+    if not lt:
+        return None, False
     return (lt == "fulfillment"), (lt == "self_service")
+
+
+def _ml_venta_full(orden_full, item_id: str) -> bool:
+    """¿La venta salió de Full? Manda el envío REAL de la orden: una publicación
+    Full con Flex activo también vende por Flex, y esa unidad sale de bodega.
+    Solo si ML no informó el envío se usa el tipo de la publicación."""
+    return _ml_item_full(item_id) if orden_full is None else bool(orden_full)
 
 
 def _ml_kat_order_flags(order: dict):
@@ -3597,14 +3585,14 @@ async def webhook_ml(request: Request):
             if not r or r.status_code != 200:
                 return
             order = r.json()
-            _of, es_flex = _ml_order_flags(order)   # Flex = self_service (nivel orden)
+            of, es_flex = _ml_order_flags(order)   # nivel orden (envío real)
             agg = {}
             for oi in order.get("order_items", []):
                 iid = (oi.get("item") or {}).get("id")
                 qty = int(oi.get("quantity") or 0)
                 code = _ml_code_for_item(iid) if iid else ""
                 if code and qty:
-                    k = (code, _ml_item_full(iid))
+                    k = (code, _ml_venta_full(of, iid))
                     agg[k] = agg.get(k, 0) + qty
             items = [(c, q, f, es_flex) for (c, f), q in agg.items()]
             if items:
@@ -4319,14 +4307,14 @@ def _ml_poll_once():
                             "select=estado" % _q_(oid)) or []
             if ev and ev[0].get("estado") in ("procesado", "procesando"):
                 continue
-            _of, es_flex = _ml_order_flags(od)   # Flex = self_service (nivel orden)
+            of, es_flex = _ml_order_flags(od)   # nivel orden (envío real)
             agg = {}
             for oi in od.get("order_items", []):
                 iid = (oi.get("item") or {}).get("id")
                 qty = int(oi.get("quantity") or 0)
                 code = _ml_code_for_item(iid) if iid else ""
                 if code and qty:
-                    k = (code, _ml_item_full(iid))
+                    k = (code, _ml_venta_full(of, iid))
                     agg[k] = agg.get(k, 0) + qty
             if agg:
                 items = [(c, q, f, es_flex) for (c, f), q in agg.items()]
