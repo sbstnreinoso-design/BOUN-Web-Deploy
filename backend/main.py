@@ -2323,7 +2323,7 @@ def _ml_set_stock_one(item_id: str, cantidad: int, dry: bool = False,
     Devuelve un dict plano (lo usan el endpoint y el motor de propagación).
 
     Seguridad:
-    - Salta Full, cerradas y catálogo (skip, no error).
+    - Salta Full y cerradas (skip, no error). Catálogo se escribe por /items.
     - Escritura absoluta → idempotente: reaplicar el mismo plan no descuadra.
     - `max_delta`: si |nuevo-actual| supera el tope, NO escribe (skip=delta_guard).
     - Snapshot del stock `actual` para auditoría y reversión.
@@ -2356,17 +2356,11 @@ def _ml_set_stock_one(item_id: str, cantidad: int, dry: bool = False,
         if status == "closed":
             return {"ok": False, "skip": True, "reason": "closed",
                     "item_id": item_id}
-        if item.get("catalog_listing") is True:
-            # Catálogo: la API /items rechaza stock (not_modifiable). Se escribe
-            # por user_product (selling_address); ML lo propaga a TODAS las
-            # publicaciones ligadas a ese upid (clásica sincronizada + catálogo).
-            upid = item.get("user_product_id") or ""
-            if not upid:
-                return {"ok": False, "skip": True, "reason": "catalog_no_upid",
-                        "item_id": item_id}
-            return _ml_up_stock_one(upid, c, dry=dry, max_delta=max_delta,
-                                    item_id=item_id, reactivate=reactivate,
-                                    acct=acct)
+        # Catálogo: se escribe por /items como cualquier publicación (ML propaga
+        # al resto del user_product). El endpoint /user-products/{upid}/stock/
+        # type/selling_address solo existe en MLA y MLC; en MCO responde 400
+        # "the site is blocked for modifications to the selling address".
+        es_catalogo = item.get("catalog_listing") is True
         # Pausadas: solo se tocan si reactivate=True Y están pausadas por falta de
         # stock Y hay algo que cargar. Las pausadas a propósito quedan intactas.
         reactivar = False
@@ -2408,6 +2402,11 @@ def _ml_set_stock_one(item_id: str, cantidad: int, dry: bool = False,
                     "applied_to": applied_to, "reactivar": reactivar,
                     "ml_status": pr.status_code}
         txt = (pr.text or "").lower()
+        if es_catalogo and pr.status_code in (400, 403, 409, 422):
+            # Rechazo de ML en catálogo: saltado, conservando el motivo crudo.
+            return {"ok": False, "skip": True, "reason": "catalog_blocked",
+                    "detail": (pr.text or "")[:300],
+                    "ml_status": pr.status_code, "item_id": item_id}
         if "not_modifiable" in txt or "catalog_listing" in txt:
             return {"ok": False, "skip": True, "reason": "closed/catalog",
                     "item_id": item_id}
@@ -2477,7 +2476,8 @@ def _ml_up_stock_one(upid, c, dry=False, max_delta=None, item_id="",
 @app.get("/api/ml/up-stock")
 def ml_up_stock(key: str = "", upid: str = "", item_id: str = "",
                 cantidad: str = "", dry: str = "1", loc_type: str = "selling_address",
-                via: str = "", authorization: Optional[str] = Header(None)):
+                via: str = "", acct: str = "boun",
+                authorization: Optional[str] = Header(None)):
     """DIAGNÓSTICO/escritura de stock por user_product (catálogo). Auth por
     sesión (Bearer) o key. Sin `cantidad` → solo GET (stock + x-version). Con
     `cantidad`: dry=1 calcula; dry=0 escribe a /stock/type/{loc_type}."""
@@ -2487,10 +2487,11 @@ def ml_up_stock(key: str = "", upid: str = "", item_id: str = "",
         gg = _ml_guard(key)
         if gg:
             return gg
+    acct = "kat" if acct == "kat" else "boun"
     up = upid
     if not up and item_id:
         r = _ml_request("GET", "/items/%s?attributes=user_product_id,"
-                        "catalog_listing" % item_id)
+                        "catalog_listing" % item_id, acct=acct)
         if r is not None and r.status_code == 200:
             up = (r.json() or {}).get("user_product_id") or ""
     if not up:
@@ -2500,7 +2501,7 @@ def ml_up_stock(key: str = "", upid: str = "", item_id: str = "",
     item_info = {}
     if item_id:
         ri = _ml_request("GET", "/items/%s?attributes=id,status,catalog_listing,"
-                         "user_product_id,shipping" % item_id)
+                         "user_product_id,shipping" % item_id, acct=acct)
         if ri is not None and ri.status_code == 200:
             ij = ri.json() or {}
             item_info = {"catalog_listing": ij.get("catalog_listing"),
@@ -2508,7 +2509,7 @@ def ml_up_stock(key: str = "", upid: str = "", item_id: str = "",
                          "user_product_id": ij.get("user_product_id"),
                          "logistic": (ij.get("shipping") or {}).get("logistic_type")}
     if cantidad == "":
-        s = _ml_request("GET", "/user-products/%s/stock" % up)
+        s = _ml_request("GET", "/user-products/%s/stock" % up, acct=acct)
         if s is None:
             return JSONResponse({"ok": False, "error": "ml_not_connected"},
                                 status_code=502, headers=_EXPORT_CORS)
@@ -2531,11 +2532,13 @@ def ml_up_stock(key: str = "", upid: str = "", item_id: str = "",
     if via == "items" and item_id:
         # Probar escribir por /items (ruta de publicación normal). Para no-catálogo
         # ML acepta available_quantity; ML propaga al catálogo sincronizado.
-        res = _ml_set_stock_one(item_id, c, dry=(dry == "1"), reactivate=True)
+        res = _ml_set_stock_one(item_id, c, dry=(dry == "1"), reactivate=True,
+                                acct=acct)
         res["item_info"] = item_info
         code = 200 if (res.get("ok") or res.get("skip")) else 502
         return JSONResponse(res, status_code=code, headers=_EXPORT_CORS)
-    res = _ml_up_stock_one(up, c, dry=(dry == "1"), item_id=item_id, loc_type=loc_type)
+    res = _ml_up_stock_one(up, c, dry=(dry == "1"), item_id=item_id, loc_type=loc_type,
+                           acct=acct)
     res["item_info"] = item_info
     code = 200 if (res.get("ok") or res.get("skip")) else 502
     return JSONResponse(res, status_code=code, headers=_EXPORT_CORS)
@@ -2750,6 +2753,40 @@ def _ml_active_pubs(product_id: int, include_paused_oos: bool = False) -> tuple:
     return activas, excl
 
 
+def _ml_kat_pubs(ext_ids: list, include_paused_oos: bool = False) -> list:
+    """Publicaciones KAT con su user_product, para agrupar hermanas igual que en
+    BOUN: comparten stock en ML, así que son UN grupo y se escriben una vez.
+    Entran las activas y (si include_paused_oos) las agotadas; Full, cerradas y
+    pausadas por otra razón no se llevan parte del reparto. Si ML no responde
+    por una, se conserva como grupo propio (comportamiento anterior)."""
+    info = {}
+    for i in range(0, len(ext_ids), 20):
+        r = _ml_request("GET", "/items?ids=%s&attributes=id,status,sub_status,"
+                        "shipping,catalog_listing,user_product_id"
+                        % ",".join(ext_ids[i:i + 20]), acct="kat")
+        if r is None or r.status_code != 200:
+            continue
+        for e in (r.json() or []):
+            b = e.get("body") or {}
+            if e.get("code") == 200 and b.get("id"):
+                info[b["id"]] = b
+    out = []
+    for iid in ext_ids:
+        b = info.get(iid)
+        if b is None or not b.get("status"):
+            out.append({"key": iid, "ventas": 0, "upid": "", "catalog": False})
+            continue
+        if (b.get("shipping") or {}).get("logistic_type") == "fulfillment":
+            continue
+        agotada = (b["status"] == "paused"
+                   and "out_of_stock" in (b.get("sub_status") or []))
+        if b["status"] == "active" or (agotada and include_paused_oos):
+            out.append({"key": iid, "ventas": 0,
+                        "upid": b.get("user_product_id") or "",
+                        "catalog": bool(b.get("catalog_listing"))})
+    return out
+
+
 def _reps_por_userproduct(pubs: list) -> list:
     """Agrupa publicaciones ML por user_product y devuelve UN representante por
     grupo: las que comparten upid comparten stock en ML, así que cuentan como UN
@@ -2834,7 +2871,8 @@ def _compute_plan(codigo: str, disponible: int, reactivate: bool = False) -> dic
         except Exception:
             pass
     _add_grupos("mercadolibre_kat",
-                [{"key": k, "ventas": 0} for k in sorted(set(kat_ids))])
+                _reps_por_userproduct(_ml_kat_pubs(
+                    sorted(set(kat_ids)), include_paused_oos=reactivate)))
     # Falabella: SKUs del CSV histórico + las publicaciones MAPEADAS en
     # inventory_links (sección Mapeo). Antes el reparto usaba SOLO el CSV
     # estático, así que una publicación de Falabella mapeada por Mapeo y que no
@@ -7762,7 +7800,7 @@ def _scan_row(canal: str, r: dict, dry: bool) -> dict:
         accion = "escribiria" if dry else "escrito"
     return {"canal": canal, "ref": str(ref), "actual": actual,
             "objetivo": objetivo, "accion": accion,
-            "detalle": str(r.get("error") or "")[:160]}
+            "detalle": str(r.get("error") or r.get("detail") or "")[:160]}
 
 
 def _scan_reconcile(channels: set, dry: bool, tag: str = "scan"):
