@@ -565,6 +565,12 @@ def count_admins() -> int:
 
 # ── INVENTARIO (productos físicos ↔ publicaciones ML) ─────────────────────────
 
+# Función opcional (la fija main.py) que recibe los vínculos de un producto y
+# devuelve su stock REAL en Full (int) o None si no hay dato. Ver
+# main._full_qty_for_links.
+FULL_PROVIDER = None
+
+
 def inv_list_products() -> list:
     """Productos del inventario con sus publicaciones vinculadas, el
     conteo y la foto de la publicación MÁS VENDIDA (para identificar)."""
@@ -619,6 +625,18 @@ def inv_list_products() -> list:
                 if key not in _seen:
                     _seen[key] = float(l.get("ml_qty") or 0)
         p["qty_full"] = int(sum(_seen.values()))
+        # Stock REAL de Full leído de ML (meli_facility por user_product).
+        # Si el proveedor (main.py) tiene dato para este producto, manda él;
+        # si no, queda el cálculo anterior como respaldo.
+        if FULL_PROVIDER is not None:
+            try:
+                _real = FULL_PROVIDER(ls)
+                if _real is not None:
+                    p["qty_full_snapshot"] = p["qty_full"]
+                    p["qty_full"] = int(_real)
+                    p["qty_full_src"] = "ml_meli_facility"
+            except Exception:
+                pass
         # Valoración: promedios de precio y neto/u de sus publicaciones
         _pr = [float(l.get("ml_price") or 0) for l in ls
                if (l.get("ml_price") or 0) > 0]

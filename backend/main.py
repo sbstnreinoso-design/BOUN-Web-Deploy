@@ -8021,6 +8021,198 @@ def _start_scan_daily():
     threading.Thread(target=_scan_daily_loop, daemon=True).start()
 
 
+# ── Stock REAL de ML Full por producto (meli_facility) ───────────────────────
+# Antes, "ML Full" salía de ml_qty/ml_logistic guardados en cada vínculo: solo
+# se refrescaban al abrir Mis Productos y solo contaban si la publicación
+# ENTERA era fulfillment (las mixtas Flex+Full quedaban en 0). Ahora se lee
+# GET /user-products/{upid}/stock → location "meli_facility" (= unidades en
+# Full) para cada user_product vinculado (cuentas BOUN y KAT), cada 30 min en
+# segundo plano. Caché persistente en el setting "inv_full_cache".
+_FULL_LOCK = threading.Lock()
+_FULL_STATE = {"ts": 0.0, "running": False, "up": None, "items": None,
+               "err": "", "n_ok": 0, "n_err": 0, "dur": 0.0}
+_FULL_TTL = 30 * 60
+
+
+def _full_acct(channel) -> str:
+    return "kat" if (channel or "") == "mercadolibre_kat" else "boun"
+
+
+def _full_load():
+    if _FULL_STATE["up"] is None:
+        try:
+            raw = db.get_setting("inv_full_cache", "") or ""
+            d = json.loads(raw) if raw else {}
+        except Exception:
+            d = {}
+        _FULL_STATE["up"] = d.get("up") or {}
+        _FULL_STATE["items"] = d.get("items") or {}
+        _FULL_STATE["ts"] = float(d.get("ts") or 0)
+    return _FULL_STATE["up"], _FULL_STATE["items"]
+
+
+def _full_keys_for_links(links):
+    """Claves 'acct|upid' (únicas) de los vínculos ML de un producto, o None
+    si algún vínculo ML no se pudo resolver a user_product."""
+    _up, items = _full_load()
+    keys, pending = set(), False
+    for l in links or []:
+        ch = l.get("channel") or "mercadolibre"
+        if ch not in ("mercadolibre", "mercadolibre_kat"):
+            continue
+        acct = _full_acct(ch)
+        upid = l.get("ml_upid") or ""
+        if upid:
+            keys.add(acct + "|" + upid)
+            continue
+        ups = items.get(acct + "|" + (l.get("ml_item_id") or ""))
+        if ups is None:
+            pending = True
+            continue
+        for u in ups:
+            keys.add(acct + "|" + u)
+    return keys, pending
+
+
+def _full_qty_for_links(links):
+    """Proveedor para db.inv_list_products: stock real en Full o None."""
+    up, _items = _full_load()
+    if not up:
+        return None
+    keys, pending = _full_keys_for_links(links)
+    if not keys:
+        return None if pending else (0 if any(
+            (l.get("channel") or "mercadolibre") in
+            ("mercadolibre", "mercadolibre_kat") for l in links or []) else None)
+    if any(k not in up for k in keys):
+        return None
+    return sum(int(up[k] or 0) for k in keys)
+
+
+def _full_refresh():
+    """Lee de ML el stock en Full de todos los user_products vinculados."""
+    with _FULL_LOCK:
+        if _FULL_STATE["running"]:
+            return {"ok": False, "error": "ya_en_curso"}
+        _FULL_STATE["running"] = True
+    t0 = time.time()
+    try:
+        old_up, old_items = _full_load()
+        _ch = "channel," if db.channel_supported() else ""
+        links = db._sb_get("inventory_links?select=%sml_item_id,ml_upid" % _ch) or []
+        need_items = {"boun": set(), "kat": set()}
+        ups = set()
+        for l in links:
+            ch = l.get("channel") or "mercadolibre"
+            if ch not in ("mercadolibre", "mercadolibre_kat"):
+                continue
+            acct = _full_acct(ch)
+            if l.get("ml_upid"):
+                ups.add((acct, l["ml_upid"]))
+            elif l.get("ml_item_id"):
+                need_items[acct].add(l["ml_item_id"])
+        items = dict(old_items or {})
+        # Vínculos sin user_product guardado: resolver por el item (incluye
+        # las variaciones, cada una con su propio user_product).
+        for acct, ids in need_items.items():
+            ids = sorted(ids)
+            for i in range(0, len(ids), 20):
+                batch = ids[i:i + 20]
+                r = _ml_request("GET", "/items?ids=%s&attributes=id,"
+                                "user_product_id,variations" % ",".join(batch),
+                                acct=acct)
+                if r is None or r.status_code != 200:
+                    continue
+                for e in (r.json() or []):
+                    b = e.get("body") or {}
+                    iid = b.get("id")
+                    if not iid or e.get("code") != 200:
+                        continue
+                    lst = []
+                    if b.get("user_product_id"):
+                        lst.append(b["user_product_id"])
+                    for v in (b.get("variations") or []):
+                        if isinstance(v, dict) and v.get("user_product_id"):
+                            lst.append(v["user_product_id"])
+                    lst = sorted(set(lst))
+                    items[acct + "|" + iid] = lst
+                    for u in lst:
+                        ups.add((acct, u))
+        up = dict(old_up or {})
+        n_ok = n_err = 0
+        for acct, u in sorted(ups):
+            r = _ml_request("GET", "/user-products/%s/stock" % u, acct=acct)
+            if r is None or r.status_code >= 500 or r.status_code == 429:
+                n_err += 1      # se conserva el último valor conocido
+                continue
+            if r.status_code != 200:
+                up[acct + "|" + u] = 0   # 404 = sin stock registrado
+                n_ok += 1
+                continue
+            try:
+                d = r.json() or {}
+            except Exception:
+                n_err += 1
+                continue
+            q = 0
+            for loc in (d.get("locations") or []):
+                if loc.get("type") == "meli_facility":
+                    q += int(loc.get("quantity") or 0)
+            up[acct + "|" + u] = q
+            n_ok += 1
+        ts = time.time()
+        _FULL_STATE.update({"up": up, "items": items, "ts": ts, "n_ok": n_ok,
+                            "n_err": n_err, "err": "", "dur": ts - t0})
+        try:
+            db.set_setting("inv_full_cache", json.dumps(
+                {"ts": ts, "up": up, "items": items}, separators=(",", ":")))
+        except Exception:
+            pass
+        return {"ok": True, "user_products": len(ups), "ok_n": n_ok,
+                "errores": n_err, "segundos": round(ts - t0, 1)}
+    except Exception as e:
+        _FULL_STATE["err"] = str(e)[:200]
+        return {"ok": False, "error": str(e)[:200]}
+    finally:
+        _FULL_STATE["running"] = False
+
+
+def _full_loop():
+    time.sleep(20)
+    while True:
+        try:
+            _full_load()
+            if time.time() - float(_FULL_STATE["ts"] or 0) >= _FULL_TTL:
+                _full_refresh()
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+@app.on_event("startup")
+def _start_full_loop():
+    db.FULL_PROVIDER = _full_qty_for_links
+    threading.Thread(target=_full_loop, daemon=True).start()
+
+
+@app.get("/api/inventory/full-status")
+def inv_full_status(user: dict = Depends(_current_user)):
+    up, items = _full_load()
+    return {"ok": True, "ts": _FULL_STATE["ts"], "running": _FULL_STATE["running"],
+            "user_products": len(up or {}), "items": len(items or {}),
+            "ok_n": _FULL_STATE["n_ok"], "errores": _FULL_STATE["n_err"],
+            "error": _FULL_STATE["err"], "segundos": round(_FULL_STATE["dur"], 1)}
+
+
+@app.post("/api/inventory/full-refresh")
+def inv_full_refresh(user: dict = Depends(_current_user)):
+    """Refresca YA el stock real de Full (tarda ~1-2 min; corre en 2º plano)."""
+    if _FULL_STATE["running"]:
+        return {"ok": True, "started": False, "running": True}
+    threading.Thread(target=_full_refresh, daemon=True).start()
+    return {"ok": True, "started": True}
+
+
 # ── Motor de sincronización — PLAN en DRY-RUN (no escribe en ningún canal) ────
 
 @app.options("/api/sync/plan")
