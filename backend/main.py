@@ -8080,6 +8080,9 @@ def _full_qty_for_links(links):
     if not up:
         return None
     keys, pending = _full_keys_for_links(links)
+    if pending:
+        # Algún vínculo ML aún sin resolver: no dar un número a medias.
+        return None
     if not keys:
         return None if pending else (0 if any(
             (l.get("channel") or "mercadolibre") in
@@ -8121,12 +8124,33 @@ def _full_refresh():
                 r = _ml_request("GET", "/items?ids=%s&attributes=id,"
                                 "user_product_id,variations" % ",".join(batch),
                                 acct=acct)
-                if r is None or r.status_code != 200:
-                    continue
-                for e in (r.json() or []):
-                    b = e.get("body") or {}
+                bodies = []
+                if r is not None and r.status_code == 200:
+                    try:
+                        for e in (r.json() or []):
+                            if isinstance(e, dict) and "body" in e:
+                                if e.get("code") in (200, None):
+                                    bodies.append(e.get("body") or {})
+                            elif isinstance(e, dict):
+                                bodies.append(e)
+                    except Exception:
+                        bodies = []
+                got = {b.get("id") for b in bodies if b.get("id")}
+                # Lo que el lote no resolvió se consulta de una en una.
+                for iid in batch:
+                    if iid in got:
+                        continue
+                    r1 = _ml_request("GET", "/items/%s?attributes=id,"
+                                     "user_product_id,variations" % iid,
+                                     acct=acct)
+                    if r1 is not None and r1.status_code == 200:
+                        try:
+                            bodies.append(r1.json() or {})
+                        except Exception:
+                            pass
+                for b in bodies:
                     iid = b.get("id")
-                    if not iid or e.get("code") != 200:
+                    if not iid:
                         continue
                     lst = []
                     if b.get("user_product_id"):
