@@ -23,6 +23,7 @@ from typing import Optional, List
 
 import database as db
 import dropship
+import devoluciones
 
 app = FastAPI(title="BOUN Análisis ML")
 
@@ -9583,12 +9584,16 @@ def _ds_propagate(codigo: str, disp: int):
 app.include_router(dropship.build_router(_current_user, _admin, _ml_request,
                                          _ds_propagate))
 
+# ── DEVOLUCIONES (módulo devoluciones.py) ────────────────────────────────────
+app.include_router(devoluciones.build_router(_current_user, _admin,
+                                             _cerebro_set_heartbeat))
+
 
 # ── Frontend estático ────────────────────────────────────────────────────────
 
 # Render solo redespliega cuando cambia algo dentro de backend/ (rootDir). Al subir
 # cambios SOLO del frontend, actualiza esta marca para que el deploy se dispare.
-_FRONT_BUILD = "2026-12-18 Dropshipping: links de catálogo /p/ de la tienda De Rocha en ML"
+_FRONT_BUILD = "2026-12-30 Devoluciones: sección nueva con foto y revisión de cada producto"
 _FRONT = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 
 

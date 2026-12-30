@@ -59,6 +59,7 @@ const NAV=[
   ["mapeo","🔗  Mapeo"],
   ["denuncias","🛡  Denuncias"],
   ["ventas","↗  Ventas"],
+  ["devoluciones","↩  Devoluciones"],
   ["maria_jose","💸  María José"],
   ["flex","🚚  Envíos Flex"],
   ["dropship","📦  Dropshipping"],
@@ -84,6 +85,7 @@ function showApp(){
   refreshDenunciasBadge();
   refreshEmbarquesBadge();
   if(typeof refreshDropshipBadge==="function") refreshDropshipBadge();
+  if(typeof refreshDevolBadge==="function") refreshDevolBadge();
   scanGlobalPoll();
 }
 // ── Indicador flotante global de escaneo (badge fijo, cualquier sección) ─────
@@ -171,6 +173,7 @@ function go(id){
   else if(id==="mapeo") renderMapeo();
   else if(id==="denuncias") renderDenuncias();
   else if(id==="ventas") renderSales();
+  else if(id==="devoluciones") renderDevoluciones();
   else if(id==="maria_jose") renderMariaJose();
   else if(id==="flex") renderFlex();
   else if(id==="dropship") renderDropship();
