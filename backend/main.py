@@ -2363,10 +2363,17 @@ def _ml_set_stock_one(item_id: str, cantidad: int, dry: bool = False,
         es_catalogo = item.get("catalog_listing") is True
         # Pausadas: solo se tocan si reactivate=True Y están pausadas por falta de
         # stock Y hay algo que cargar. Las pausadas a propósito quedan intactas.
+        # Excepción: si el objetivo es 0 y la pausada aún muestra unidades,
+        # se baja a 0 sin cambiarle el estado, para que no quede stock fantasma.
         reactivar = False
         if status == "paused":
             if reactivate and ("out_of_stock" in sub) and c > 0:
                 reactivar = True
+            elif (c == 0
+                  and (int(item.get("available_quantity") or 0) > 0
+                       or any(int(v.get("available_quantity") or 0) > 0
+                              for v in variations))):
+                pass    # sigue pausada; solo se corrige la cantidad
             else:
                 return {"ok": False, "skip": True, "reason": "paused",
                         "item_id": item_id}
@@ -2918,9 +2925,19 @@ def _compute_plan(codigo: str, disponible: int, reactivate: bool = False) -> dic
         _pref = canal + "|"
         return {k[len(_pref):]: v for k, v in plan.items() if k.startswith(_pref)}
 
-    out["mercadolibre"] = {"reparto": _plan_de("mercadolibre"),
-                           "excluidas": ml_excl}
-    out["mercadolibre_kat"] = {"reparto": _plan_de("mercadolibre_kat")}
+    _rep_ml = _plan_de("mercadolibre")
+    if min(disponible, disp_ml) <= 0:
+        # Sin unidades: las PAUSADAS también se llevan a 0 (antes quedaban fuera
+        # del plan y conservaban unidades que ya no existen; caso lila, dic-2026).
+        for _e in ml_excl:
+            if _e.get("motivo") == "paused":
+                _rep_ml.setdefault(_e["item_id"], 0)
+    out["mercadolibre"] = {"reparto": _rep_ml, "excluidas": ml_excl}
+    _rep_kat = _plan_de("mercadolibre_kat")
+    if min(disponible, disp_ml) <= 0:
+        for _k in kat_ids:          # el escritor salta Full, cerradas y las ya en 0
+            _rep_kat.setdefault(_k, 0)
+    out["mercadolibre_kat"] = {"reparto": _rep_kat}
     out["falabella"] = {"reparto": _plan_de("falabella")}
     for ckey in _SHOPIFY_SHOPS:
         out[ckey] = {"reparto": _plan_de(ckey),
