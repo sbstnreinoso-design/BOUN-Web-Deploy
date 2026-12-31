@@ -365,6 +365,7 @@ def conciliar(ventas_calc=None):
                         if (v.get("sku") or "").upper() in grupo
                         and v["key"] not in usadas
                         and not v.get("excluir")
+                        and not v.get("devuelta_bodega")
                         and v.get("envio") != "full"
                         and v.get("estado") != "cancelada"
                         and (v.get("fecha") or "") > cut
@@ -429,7 +430,8 @@ def conciliar(ventas_calc=None):
     ultimo = max([t.get("fecha") or "" for t in tiqs if not t.get("historico")] or [""])
     sin = []
     for v in ventas_calc:
-        if v["key"] in usadas or v.get("excluir") or v.get("estado") in ("cancelada",) \
+        if v["key"] in usadas or v.get("excluir") or v.get("devuelta_bodega") \
+                or v.get("estado") in ("cancelada",) \
                 or v.get("envio") == "full":
             continue
         if (v.get("fecha") or "") <= cut:

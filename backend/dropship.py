@@ -1119,6 +1119,31 @@ def _venta_from(acct, order, oi, sku, prods, tarifas, ventas_prev):
     return v
 
 
+# Devoluciones que ya llegaron a nuestra bodega (sección Devoluciones): esas
+# ventas dejan de ser deuda con el proveedor (De Rocha las descuenta al recibir
+# la devolución). Las que van a Full no cuentan: no vuelven al proveedor.
+_DEV_CACHE = {"t": 0.0, "m": {}}
+
+
+def _devueltas() -> dict:
+    if time.time() - _DEV_CACHE["t"] < 60:
+        return _DEV_CACHE["m"]
+    m = {}
+    try:
+        rows = db._sb_get("app_settings?key=eq.devoluciones_v1&select=value")
+        if rows:
+            items = (json.loads(rows[0]["value"]) or {}).get("items") or {}
+            for iid, it in items.items():
+                if it.get("llego") and it.get("donde") != "full":
+                    skus = [(x.get("sku") or "").upper() for x in (it.get("productos") or [])]
+                    m[str(iid)] = {"fecha": it.get("llego"), "titulo": it.get("titulo") or "",
+                                   "skus": [k for k in skus if k]}
+        _DEV_CACHE.update(t=time.time(), m=m)
+    except Exception:
+        return _DEV_CACHE["m"]      # si falla, se usa lo último leído
+    return m
+
+
 def calc_venta(v: dict) -> dict:
     """Completa una venta con lo que se le debe al proveedor y la utilidad."""
     v = dict(v)
@@ -1139,7 +1164,17 @@ def calc_venta(v: dict) -> dict:
     if propio:
         envio_prov = 0
         sin_tarifa = False
-    if v.get("excluir") or cancel_sin_envio or propio:
+    dev = None
+    if not propio and v.get("acct") in ("boun", "kat"):
+        dm = _devueltas()
+        dev = dm.get(str(v.get("order_id") or ""))
+        if not dev:
+            dp = dm.get(str(v.get("pack") or ""))
+            # devolución de un paquete: solo las ventas cuyo SKU va en ella
+            if dp and (not dp["skus"] or (v.get("sku") or "").upper() in dp["skus"]):
+                dev = dp
+    v["devuelta_bodega"] = dev["fecha"] if dev else None
+    if v.get("excluir") or cancel_sin_envio or propio or dev:
         debe = 0
     else:
         debe = producto + envio_prov
@@ -1148,9 +1183,9 @@ def calc_venta(v: dict) -> dict:
     v["debe"] = debe
     v["sin_tarifa"] = bool(sin_tarifa)
     v["inventario_propio"] = propio
-    v["utilidad"] = (0 if (v.get("excluir") or v.get("estado") == "cancelada")
+    v["utilidad"] = (0 if (v.get("excluir") or v.get("estado") == "cancelada" or dev)
                      else _int(v.get("neto_ml")) - (producto if propio else debe))
-    v["cuenta"] = not (v.get("excluir") or v.get("estado") == "cancelada")
+    v["cuenta"] = not (v.get("excluir") or v.get("estado") == "cancelada" or dev)
     return v
 
 
